@@ -28,6 +28,7 @@ func main() {
 	maxQueue := envInt("CAS_MAX_QUEUE", 100)
 	certFile := os.Getenv("CAS_CERT_FILE")
 	keyFile := os.Getenv("CAS_KEY_FILE")
+	tlsPort := os.Getenv("CAS_TLS_PORT")
 
 	// Burst and sustained limits. NationStates publishes both as headers —
 	// ratelimit-limit, ratelimit-policy ("50;w=30"), ratelimit-remaining,
@@ -79,19 +80,47 @@ func main() {
 		http.NotFound(w, r)
 	})
 
+	handler := corsMiddleware(loggingMiddleware(mux))
 	srv := &http.Server{
 		Addr:         fmt.Sprintf(":%s", port),
-		Handler:      corsMiddleware(loggingMiddleware(mux)),
+		Handler:      handler,
 		ReadTimeout:  40 * time.Second, // > 30s long-poll + overhead
 		WriteTimeout: 40 * time.Second,
 		IdleTimeout:  60 * time.Second,
+	}
+
+	// Optional second listener for HTTPS clients (e.g. Hare served over a
+	// Tailnet HTTPS URL). The existing CAS_PORT listener stays plain HTTP so
+	// current appliances keep working unchanged.
+	var tlsSrv *http.Server
+	if certFile != "" && keyFile != "" && tlsPort != "" {
+		tlsSrv = &http.Server{
+			Addr:         fmt.Sprintf(":%s", tlsPort),
+			Handler:      handler,
+			ReadTimeout:  srv.ReadTimeout,
+			WriteTimeout: srv.WriteTimeout,
+			IdleTimeout:  srv.IdleTimeout,
+		}
 	}
 
 	// ---- Graceful shutdown ----
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 
-	if certFile != "" && keyFile != "" {
+	if tlsSrv != nil {
+		log.Printf("[cas] listening on :%s (plain HTTP)", port)
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("[cas] server error: %v", err)
+			}
+		}()
+		log.Printf("[cas] listening on :%s (TLS, cert=%s)", tlsPort, certFile)
+		go func() {
+			if err := tlsSrv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("[cas] tls server error: %v", err)
+			}
+		}()
+	} else if certFile != "" && keyFile != "" {
 		log.Printf("[cas] listening on :%s (TLS, cert=%s)", port, certFile)
 		go func() {
 			if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
@@ -114,6 +143,11 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("[cas] shutdown error: %v", err)
+	}
+	if tlsSrv != nil {
+		if err := tlsSrv.Shutdown(ctx); err != nil {
+			log.Printf("[cas] tls shutdown error: %v", err)
+		}
 	}
 
 	// Drain waiting long-polls.

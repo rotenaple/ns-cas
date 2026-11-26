@@ -169,10 +169,15 @@ type State struct {
 
 	// Class-based quota allocation (reset at each window boundary via ResetClassBudgets).
 	// DemandSum accumulates 1+backlog per acquire call and is zeroed on reset.
-	// ClassRemaining holds each class's dispatch quota for the current window.
-	// SharedRemaining holds unallocated quota that any class may use.
+	// ClassAllocated is the quota each class started the window with;
+	// ClassRemaining holds what is left of it. SharedAllocated is the size of
+	// the spill pool when the window opened, SharedRemaining what is left of it.
+	// The allocated fields exist so the dashboard can show a meaningful meter
+	// rather than a percentage of a theoretical ceiling.
 	DemandSum       map[string]int
+	ClassAllocated  map[string]int
 	ClassRemaining  map[string]int
+	SharedAllocated int
 	SharedRemaining int
 }
 
@@ -207,15 +212,17 @@ func New(cfg Config) *State {
 	return &State{
 		cfg: cfg,
 
-		BucketLimit:    cfg.BucketLimit,
-		LocalRemaining: 1, // Conservative: allow exactly one cold-start request
-		Calibrated:     false,
-		ActiveTickets:  make(map[string]*ActiveTicket),
-		DemandSum:      make(map[string]int),
-		ClassRemaining: make(map[string]int),
+		BucketLimit:     cfg.BucketLimit,
+		LocalRemaining:  1, // Conservative: allow exactly one cold-start request
+		Calibrated:      false,
+		ActiveTickets:   make(map[string]*ActiveTicket),
+		DemandSum:       make(map[string]int),
+		ClassAllocated:  make(map[string]int),
+		ClassRemaining:  make(map[string]int),
+		SharedAllocated: cfg.BucketLimit,
 		SharedRemaining: cfg.BucketLimit,
 
-		PolicyWindowSec:   cfg.PolicyWindowSec,
+		PolicyWindowSec:    cfg.PolicyWindowSec,
 		SustainedWindowSec: cfg.SustainedWindowSec,
 		SustainedLimit:     cfg.SustainedLimit,
 	}
@@ -443,10 +450,12 @@ func (s *State) ResetClassBudgets() {
 		}
 	}
 
+	s.ClassAllocated = make(map[string]int)
 	s.ClassRemaining = make(map[string]int)
 
 	if len(active) == 0 {
 		// No demand data yet — put everything in the shared pool.
+		s.SharedAllocated = s.BucketLimit
 		s.SharedRemaining = s.BucketLimit
 		s.DemandSum = make(map[string]int)
 		return
@@ -469,14 +478,16 @@ func (s *State) ResetClassBudgets() {
 		if quota > maxAllowed {
 			quota = maxAllowed
 		}
+		s.ClassAllocated[name] = quota
 		s.ClassRemaining[name] = quota
 		allocated += quota
 	}
 
-	s.SharedRemaining = s.BucketLimit - allocated
-	if s.SharedRemaining < 0 {
-		s.SharedRemaining = 0
+	s.SharedAllocated = s.BucketLimit - allocated
+	if s.SharedAllocated < 0 {
+		s.SharedAllocated = 0
 	}
+	s.SharedRemaining = s.SharedAllocated
 
 	s.DemandSum = make(map[string]int)
 }

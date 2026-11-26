@@ -1,0 +1,1607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>CAS — Coordinated Allocation Server</title>
+<style>
+  :root{
+    --bg:#0b0e14; --panel:#121722; --panel2:#151b27;
+    --line:#232b3b; --line2:#2e3850;
+    --text:#e7ebf5; --muted:#8b95ab; --faint:#5d6880;
+    --accent:#818cf8; --accent2:#38bdf8;
+    --green:#34d399; --amber:#fbbf24; --red:#f87171; --violet:#a78bfa;
+    --radius:14px;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    font-family:Inter,'Segoe UI',system-ui,-apple-system,sans-serif;
+    background:
+      radial-gradient(1100px 520px at 8% -12%,rgba(129,140,248,.13),transparent 60%),
+      radial-gradient(900px 480px at 100% -4%,rgba(56,189,248,.09),transparent 55%),
+      var(--bg);
+    color:var(--text);font-size:14px;line-height:1.5;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .muted{color:var(--muted)}
+  .num{font-variant-numeric:tabular-nums}
+  .mono{font-family:var(--mono)}
+  .hide-mobile{display:inline}
+
+  /* ---------- top bar ---------- */
+  .topbar{
+    position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;
+    gap:20px;padding:14px 28px;background:rgba(11,14,20,.82);backdrop-filter:blur(14px);
+    border-bottom:1px solid var(--line);
+  }
+  .brand{display:flex;align-items:center;gap:13px;min-width:0;flex:1 1 auto}
+  .brand>div{min-width:0}
+  .logo{
+    width:40px;height:40px;flex:0 0 auto;border-radius:12px;display:grid;place-items:center;
+    background:linear-gradient(145deg,#4f46e5,#0ea5e9);
+    box-shadow:0 6px 20px rgba(79,70,229,.35),inset 0 1px 0 rgba(255,255,255,.25);
+  }
+  .logo svg{width:23px;height:23px;display:block}
+  .brand h1{font-size:16px;font-weight:650;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .brand .sub{font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:7px}
+  .pulse{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 rgba(52,211,153,.5);animation:pulse 2.4s infinite}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.45)}70%{box-shadow:0 0 0 7px rgba(52,211,153,0)}100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}}
+  .top-actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+  .select-wrap{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
+  .select-wrap select{
+    background:#0c111a;color:var(--text);border:1px solid var(--line2);border-radius:9px;
+    padding:7px 11px;font-size:12.5px;outline:none;max-width:190px;cursor:pointer;
+  }
+  .select-wrap select:focus{border-color:var(--accent)}
+  .updated{font-size:11.5px;color:var(--muted);white-space:nowrap}
+  .updated b{color:var(--text);font-weight:600}
+
+  /* ---------- layout ---------- */
+  main{max-width:1520px;margin:0 auto;padding:22px 28px 48px;display:grid;gap:18px}
+  .grid{display:grid;gap:18px;grid-template-columns:repeat(12,minmax(0,1fr))}
+  .span-4{grid-column:span 4}
+  .span-6{grid-column:span 6}
+  .span-8{grid-column:span 8}
+  .span-12{grid-column:span 12}
+  .card{
+    background:linear-gradient(180deg,var(--panel),var(--panel2));
+    border:1px solid var(--line);border-radius:var(--radius);padding:18px;min-width:0;
+    box-shadow:0 1px 0 rgba(255,255,255,.02) inset,0 10px 34px rgba(0,0,0,.16);
+  }
+  .card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap}
+  .card-head h2{font-size:13px;font-weight:650;letter-spacing:.01em;display:flex;align-items:center;gap:8px}
+  .card-head p{font-size:11.5px;color:var(--muted);margin-top:3px}
+  .count{
+    font-size:10.5px;font-weight:600;color:var(--muted);background:#0c111a;border:1px solid var(--line);
+    border-radius:999px;padding:1px 7px;
+  }
+  .mt{margin-top:12px}
+
+  /* ---------- KPI strip ---------- */
+  .kpis{display:grid;grid-template-columns:1.35fr repeat(5,1fr);gap:14px}
+  .kpi{
+    position:relative;overflow:hidden;border:1px solid var(--line);border-radius:13px;
+    background:linear-gradient(180deg,rgba(21,27,39,.95),rgba(18,23,34,.95));
+    padding:14px 15px;min-width:0;
+  }
+  .kpi::before{content:"";position:absolute;inset:0 0 auto 0;height:2px;background:var(--line2);opacity:.9}
+  .kpi[data-field="window"]::before{background:linear-gradient(90deg,var(--accent2),transparent)}
+  .kpi[data-field="available"]::before{background:linear-gradient(90deg,var(--green),transparent)}
+  .kpi[data-field="inflight"]::before{background:linear-gradient(90deg,var(--accent),transparent)}
+  .kpi[data-field="queue"]::before{background:linear-gradient(90deg,var(--amber),transparent)}
+  .kpi[data-field="sustained"]::before{background:linear-gradient(90deg,var(--violet),transparent)}
+  .kpi[data-field="lockdown"]::before{background:linear-gradient(90deg,var(--red),transparent)}
+  .kpi-label{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);font-weight:600}
+  .kpi-value{font-size:29px;font-weight:700;line-height:1.15;margin-top:6px;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+  .kpi-value.ok{color:var(--green)}
+  .kpi-value.bad{color:var(--red)}
+  .kpi-value.warn{color:var(--amber)}
+  .kpi-sub{font-size:11px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .kpi-sub b{color:var(--text);font-weight:600}
+  .kpi-row{display:flex;align-items:center;gap:12px;margin-top:4px}
+
+  .ring-wrap{position:relative;width:70px;height:70px;flex:0 0 auto}
+  .ring{width:70px;height:70px;display:block;transform:rotate(-90deg)}
+  .ring-bg{fill:none;stroke:#0b0f17;stroke-width:7}
+  .ring-fg{fill:none;stroke:var(--accent2);stroke-width:7;stroke-linecap:round;transition:stroke-dashoffset .8s linear,stroke .3s}
+  .ring-fg.ring-hot{stroke:var(--amber)}
+  .ring-fg.ring-cold{stroke:var(--red)}
+  .ring-num{position:absolute;inset:0;display:grid;place-items:center;font-size:14px;font-weight:700;font-variant-numeric:tabular-nums}
+  .kpi-col{display:flex;flex-direction:column;gap:4px;min-width:0}
+
+  .meter{height:7px;background:#0b0f17;border:1px solid var(--line);border-radius:999px;overflow:hidden}
+  .meter>i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .6s ease,background .3s}
+  .meter>i.green{background:linear-gradient(90deg,#0f9f6e,var(--green))}
+  .meter>i.amber{background:linear-gradient(90deg,#b98212,var(--amber))}
+  .meter>i.red{background:linear-gradient(90deg,#b91c1c,var(--red))}
+  .meter>i.violet{background:linear-gradient(90deg,#6d4bd8,var(--violet))}
+  .meter>i.bp1{background:linear-gradient(90deg,#3d6ce0,#7c9bff)}
+  .meter>i.bp2{background:linear-gradient(90deg,#1f9b66,#4ade80)}
+  .meter>i.bp3{background:linear-gradient(90deg,#b98a16,#fcd34d)}
+  .meter>i.bsh{background:linear-gradient(90deg,#586176,#9aa4b8)}
+
+  /* ---------- pills & tags ---------- */
+  .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:600;line-height:1.5;border:1px solid transparent;white-space:nowrap}
+  .pill.ok{background:rgba(52,211,153,.12);color:#6ee7b7;border-color:rgba(52,211,153,.25)}
+  .pill.err{background:rgba(248,113,113,.12);color:#fca5a5;border-color:rgba(248,113,113,.27)}
+  .pill.warn{background:rgba(251,191,36,.12);color:#fcd34d;border-color:rgba(251,191,36,.25)}
+  .pill.info{background:rgba(56,189,248,.12);color:#7dd3fc;border-color:rgba(56,189,248,.25)}
+  .pill.violet{background:rgba(167,139,250,.12);color:#c4b5fd;border-color:rgba(167,139,250,.25)}
+  .pill.mute{background:#0c111a;color:var(--muted);border-color:var(--line)}
+  .tag{display:inline-block;padding:1px 7px;border-radius:5px;font-size:10px;font-weight:700;letter-spacing:.02em}
+  .tag.p1{background:rgba(91,140,255,.15);color:#93b4ff}
+  .tag.p2{background:rgba(47,191,129,.14);color:#6ee7b7}
+  .tag.p3{background:rgba(217,171,43,.14);color:#fcd34d}
+
+  /* ---------- segmented control ---------- */
+  .chart-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+  .seg{display:inline-flex;background:#0b0f17;border:1px solid var(--line);border-radius:9px;padding:2px;gap:2px}
+  .seg button{
+    appearance:none;border:0;background:transparent;color:var(--muted);font:inherit;font-size:11px;
+    font-weight:600;padding:5px 10px;border-radius:7px;cursor:pointer;transition:background .15s,color .15s;
+  }
+  .seg button:hover{color:var(--text)}
+  .seg button.active{background:var(--accent);color:#0b0e14}
+
+  /* ---------- traffic chart ---------- */
+  .chart-stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:14px 0 4px}
+  .chart-stats>div{background:rgba(255,255,255,.018);border:1px solid var(--line);border-radius:10px;padding:8px 11px;min-width:0}
+  .chart-stats span{display:block;font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+  .chart-stats small{display:block;font-size:9.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chart-stats .err span{color:var(--red)}
+  .chart-box{position:relative;margin-top:10px}
+  .chart-svg{position:relative;min-height:250px}
+  .chart-svg svg{display:block;width:100%;height:auto;overflow:visible}
+  .grid-line{stroke:#232b3b;stroke-width:1;stroke-dasharray:3 5;vector-effect:non-scaling-stroke}
+  .axis-label{fill:#6f7a92;font-size:var(--axis-font,10.5px);font-family:var(--mono)}
+  .req-line{fill:none;stroke:var(--accent2);stroke-width:2.1;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+  .req-line.total-line{stroke:#e2e8f0;stroke-width:1.7;opacity:.85}
+  .err-429,.err-4xx,.err-5xx{stroke:var(--bg);stroke-width:1.2;vector-effect:non-scaling-stroke}
+  .err-429{fill:#f87171}
+  .err-4xx{fill:#fbbf24}
+  .err-5xx{fill:#a78bfa}
+  .err-unk{fill:none;stroke:#94a3b8;stroke-width:1.5;vector-effect:non-scaling-stroke}
+  .crosshair{stroke:#8b95ab;stroke-width:1;stroke-dasharray:3 3;opacity:.65;pointer-events:none;vector-effect:non-scaling-stroke}
+  .chart-empty{position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);font-size:12px;pointer-events:none}
+  .legend-inline{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:10.5px;color:var(--muted);margin-top:10px}
+  .latency-block{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+  .latency-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:10px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);font-weight:600;margin-bottom:4px;flex-wrap:wrap}
+  .latency-head .muted{font-weight:500;letter-spacing:0;text-transform:none;font-size:10.5px}
+  .latency-summary{font-size:10.5px;color:var(--faint);text-transform:none;letter-spacing:0;font-variant-numeric:tabular-nums}
+  .latency-chart{min-height:96px}
+  .latency-chart svg{display:block;width:100%;height:auto;overflow:visible}
+  .lat-line{fill:none;stroke:var(--amber);stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+  .lat-p95{fill:none;stroke:#fb923c;stroke-width:1.3;stroke-dasharray:4 3;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+  .lat-max-line{fill:none;stroke:#fb7185;stroke-width:1;stroke-dasharray:2 4;opacity:.45;vector-effect:non-scaling-stroke}
+  .lat-max-dot{fill:#fb7185;opacity:.9}
+  .latency-legend{margin-top:2px;font-size:10px}
+  .lat-swatch{width:14px;height:2px;display:inline-block;border-radius:2px}
+  .lat-swatch.p50{background:var(--amber)}
+  .lat-swatch.p95{background:repeating-linear-gradient(90deg,#fb923c 0 3px,transparent 3px 5px)}
+  .lat-swatch.max{width:7px;height:7px;border-radius:50%;background:#fb7185}
+  .legend-inline .key{display:inline-flex;align-items:center;gap:6px}
+  .key-line{width:16px;height:2px;border-radius:2px;background:var(--accent2);display:inline-block}
+  .key-line.total-key{background:#e2e8f0}
+  .key-dot{width:7px;height:7px;border-radius:50%;background:var(--red);display:inline-block}
+  .key-sq{width:9px;height:9px;border-radius:2px;display:inline-block}
+  .key-hatch{width:13px;height:9px;border:1px solid rgba(244,114,182,.7);border-radius:2px;display:inline-block;background:repeating-linear-gradient(45deg,rgba(244,114,182,.75) 0 1.5px,transparent 1.5px 4px)}
+  .mk{width:8px;height:8px;display:inline-block;flex:0 0 auto}
+  .mk-429{background:#f87171;border-radius:50%}
+  .mk-4xx{background:#fbbf24;border-radius:1px;transform:rotate(45deg);width:7px;height:7px}
+  .mk-5xx{background:#a78bfa;border-radius:1px}
+  .mk-unk{border:1.5px solid #94a3b8;border-radius:50%;width:7px;height:7px}
+
+  /* ---------- health donut ---------- */
+  .health-body{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-top:14px}
+  .donut{width:150px;height:150px;flex:0 0 auto}
+  .donut svg{width:100%;height:100%;display:block}
+  .donut-big{fill:var(--text);font-size:23px;font-weight:700;font-variant-numeric:tabular-nums}
+  .donut-small{fill:var(--muted);font-size:9px;letter-spacing:.11em;text-transform:uppercase}
+  .legend{list-style:none;display:grid;gap:8px;flex:1;min-width:150px}
+  .legend li{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--muted)}
+  .legend .sw{width:9px;height:9px;border-radius:3px;flex:0 0 auto}
+  .legend .name{flex:1;color:var(--text);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .legend b{color:var(--text);font-weight:650;font-variant-numeric:tabular-nums}
+  .legend em{font-style:normal;font-size:10px;color:var(--faint);min-width:34px;text-align:right}
+
+  /* ---------- budgets ---------- */
+  .budget-rows{display:grid;gap:13px;margin-top:16px}
+  .budget-row .top{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;margin-bottom:6px}
+  .budget-row .top .name{display:flex;align-items:center;gap:7px;font-weight:600}
+  .budget-row .top .val{font-variant-numeric:tabular-nums;color:var(--muted)}
+  .budget-row .top .val b{color:var(--text);font-weight:650}
+  .budget-note{margin-top:16px;padding-top:12px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--muted)}
+  .sw-p1{background:linear-gradient(180deg,#5b8cff,#3d6ce0)}
+  .sw-p2{background:linear-gradient(180deg,#2fbf81,#1f9b66)}
+  .sw-p3{background:linear-gradient(180deg,#d9ab2b,#b98a16)}
+  .sw-sh{background:linear-gradient(180deg,#7c8498,#586176)}
+
+  /* ---------- appliance bars ---------- */
+  .app-bars{display:grid;gap:12px;margin-top:16px;max-height:330px;overflow:auto;padding-right:4px}
+  .app-row{display:grid;grid-template-columns:132px 1fr;gap:12px;align-items:center;min-width:0}
+  .app-name{font-size:11.5px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .app-track{position:relative;background:#0b0f17;border:1px solid var(--line);border-radius:7px;height:27px;overflow:hidden}
+  .app-fill{height:100%;display:flex;border-radius:6px;overflow:hidden;min-width:3px;transition:width .6s ease}
+  .app-seg{height:100%}
+  .app-seg.seg-p1{background:linear-gradient(180deg,#5b8cff,#3d6ce0)}
+  .app-seg.seg-p2{background:linear-gradient(180deg,#2fbf81,#1f9b66)}
+  .app-seg.seg-p3{background:linear-gradient(180deg,#d9ab2b,#b98a16)}
+  .app-seg.seg-un{background:linear-gradient(180deg,#7c8498,#586176)}
+  .app-meta{
+    position:absolute;right:8px;top:0;height:100%;display:flex;align-items:center;gap:7px;
+    font-size:10.5px;color:#e7ebf5;text-shadow:0 1px 3px rgba(0,0,0,.75);font-variant-numeric:tabular-nums;pointer-events:none;
+  }
+  .app-meta .err{color:#fca5a5}
+  .app-empty{padding:22px 0;text-align:center;color:var(--muted);font-size:12px}
+
+  /* ---------- tables ---------- */
+  .table-wrap{overflow:auto;max-height:430px;border:1px solid var(--line);border-radius:11px;margin-top:14px}
+  .table-wrap.tall{max-height:520px}
+  table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px}
+  thead th{
+    position:sticky;top:0;z-index:2;background:#10151f;color:var(--muted);text-align:left;
+    padding:9px 12px;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;
+    border-bottom:1px solid var(--line);white-space:nowrap;
+  }
+  tbody td{padding:9px 12px;border-top:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
+  tbody tr:nth-child(even) td{background:rgba(255,255,255,.012)}
+  tbody tr:hover td{background:rgba(129,140,248,.06)}
+  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+  td.age{color:var(--muted);font-size:11px;white-space:nowrap}
+  .empty-row td{padding:26px;text-align:center;color:var(--muted)}
+  .table-wrap::-webkit-scrollbar,.app-bars::-webkit-scrollbar{width:10px;height:10px}
+  .table-wrap::-webkit-scrollbar-thumb,.app-bars::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px;border:2px solid var(--panel)}
+
+  .lat{display:flex;align-items:center;gap:8px}
+  .lat-track{width:58px;height:5px;background:#0b0f17;border:1px solid var(--line);border-radius:999px;overflow:hidden;flex:0 0 auto}
+  .lat-track i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--green),var(--amber))}
+  .lat .num{min-width:32px;text-align:right;font-size:11px}
+
+  .stat-label{color:var(--muted);white-space:nowrap;font-weight:500}
+  .stat-label b{color:var(--text);font-weight:600}
+  .bar-cell{display:flex;align-items:center;gap:9px;justify-content:flex-end}
+  .cell-bar{width:54px;height:5px;background:#0b0f17;border:1px solid var(--line);border-radius:999px;overflow:hidden;flex:0 0 auto}
+  .cell-bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+  .stat-val-err{color:#fca5a5;font-weight:600}
+  .stat-val-ok{color:#6ee7b7}
+
+  .filter-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .filter-input{
+    background:#0b0f17;border:1px solid var(--line2);border-radius:8px;color:var(--text);
+    padding:6px 10px;font:inherit;font-size:11.5px;width:190px;outline:none;
+  }
+  .filter-input:focus{border-color:var(--accent)}
+  .filter-input::placeholder{color:var(--faint)}
+
+  .tooltip{
+    position:fixed;z-index:60;pointer-events:none;background:#0b0f17;border:1px solid var(--line2);
+    border-radius:9px;padding:9px 11px;font-size:11.5px;line-height:1.55;
+    box-shadow:0 14px 36px rgba(0,0,0,.55);min-width:155px;color:var(--text);
+  }
+  .tooltip .t-head{font-weight:650;margin-bottom:4px;color:#dbe2f0}
+  .tooltip .t-row{display:flex;justify-content:space-between;gap:18px;color:var(--muted)}
+  .tooltip .t-row b{color:var(--text);font-variant-numeric:tabular-nums}
+  .tooltip .t-row .red{color:#fca5a5}
+  .tooltip .t-sep{border-top:1px solid var(--line);margin:6px 0 5px}
+  .tooltip .t-sw{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:5px;vertical-align:middle}
+
+  @media(max-width:1240px){
+    .kpis{grid-template-columns:repeat(3,1fr)}
+  }
+  @media(max-width:1100px){
+    .span-4,.span-6,.span-8{grid-column:span 12}
+    .app-bars{max-height:none}
+  }
+  @media(max-width:760px){
+    main{padding:16px 14px 34px;gap:14px}
+    .topbar{padding:12px 14px;gap:12px;flex-wrap:wrap}
+    .brand h1{font-size:14px}
+    .updated{display:none}
+    .kpis{grid-template-columns:repeat(2,1fr);gap:10px}
+    .kpi{padding:10px 12px;border-radius:11px}
+    .kpi-label{font-size:9px;letter-spacing:.08em}
+    .kpi-value{font-size:22px;margin-top:2px}
+    .kpi-sub{font-size:10px;margin-top:1px}
+    .kpi-row{gap:8px;margin-top:2px}
+    .kpi-col{gap:2px}
+    .kpi .meter.mt{margin-top:7px}
+    .ring-wrap,.ring{width:50px;height:50px}
+    .ring-num{font-size:10.5px}
+    .hide-mobile{display:none}
+    .kpi[data-field="window"] [data-window-tag]{display:none}
+    .kpi[data-field="window"] .kpi-col .kpi-sub:last-child{display:none}
+    .chart-stats{grid-template-columns:repeat(3,1fr)}
+    .chart-stats>div:last-child{grid-column:span 2}
+    .app-row{grid-template-columns:96px 1fr}
+    .card{padding:14px}
+    .chart-svg,.latency-chart{min-height:0}
+    .table-wrap{-webkit-overflow-scrolling:touch}
+    .table-wrap table thead th:first-child,
+    .table-wrap table tbody td:first-child{
+      position:sticky;left:0;z-index:1;background:#121722;box-shadow:1px 0 0 var(--line);
+    }
+    .table-wrap table thead th:first-child{background:#10151f;z-index:3}
+    .table-wrap table tbody tr:nth-child(even) td:first-child{background:#141a26}
+  }
+  @media(max-width:480px){
+    .kpi-value{font-size:21px}
+    .brand .sub{display:none}
+    .topbar{padding:10px 12px;gap:8px}
+    .top-actions{width:100%;justify-content:flex-end}
+    .select-wrap span{display:none}
+    .select-wrap select{max-width:150px}
+    .chart-controls{gap:6px}
+    .seg button{padding:5px 7px;font-size:10.5px}
+    thead th,tbody td{padding:7px 8px}
+  }
+  @media(prefers-reduced-motion:reduce){
+    *{transition:none!important;animation:none!important}
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 12h4l2.5-6 4 12 2.5-6h5"/>
+      </svg>
+    </div>
+    <div>
+      <h1>Coordinated Allocation Server</h1>
+      <div class="sub"><span class="pulse"></span> live telemetry · NationStates API quota</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <label class="select-wrap">
+      <span>Appliance</span>
+      <select data-appliance-filter onchange="window.location.search=this.value?('?appliance='+encodeURIComponent(this.value)):''">
+        <option value="">All appliances</option>
+        {{range .Appliances}}<option value="{{.}}"{{if eq $.ApplianceFilter .}} selected{{end}}>{{.}}</option>{{end}}
+      </select>
+    </label>
+    <div class="updated">Updated <b id="updated-at">{{.GeneratedAt}}</b></div>
+  </div>
+</header>
+
+<main>
+  <!-- ================= live KPIs ================= -->
+  <section class="kpis" aria-label="Live state">
+    <div class="kpi" data-field="window">
+      <div class="kpi-label">Window remaining</div>
+      <div class="kpi-row">
+        <div class="ring-wrap">
+          <svg class="ring" viewBox="0 0 70 70" aria-hidden="true">
+            <circle class="ring-bg" cx="35" cy="35" r="29"></circle>
+            <circle class="ring-fg" data-ring cx="35" cy="35" r="29" data-circ="182.2"
+              data-window-start="{{.Live.WindowStartUnix}}" data-window-end="{{.Live.WindowEndUnix}}"
+              style="stroke-dasharray:182.2;stroke-dashoffset:0"></circle>
+          </svg>
+          <span class="ring-num" data-countdown>{{.Live.WindowDisplay}}</span>
+        </div>
+        <div class="kpi-col">
+          <span class="pill info" data-window-tag{{if ne .Live.WindowAccuracy "ns"}} hidden{{end}}>from NS headers</span>
+          <span class="kpi-sub"><b data-window-total>{{.Live.WindowSec}}</b>s policy<span class="hide-mobile"> window</span></span>
+          <span class="kpi-sub">until quota view expires</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="kpi" data-field="available">
+      <div class="kpi-label">Available slots</div>
+      <div class="kpi-value {{if gt .Live.Available 0}}ok{{else}}bad{{end}}" data-v>{{.Live.Available}}</div>
+      <div class="kpi-sub">of <b data-local>{{.Live.LocalRemaining}}</b> local remaining</div>
+      <div class="meter mt"><i class="{{if gt .Live.Available 0}}green{{else}}red{{end}}" data-avail-fill style="width:{{printf "%.0f" (pct .Live.Available .Live.LocalRemaining)}}%"></i></div>
+    </div>
+
+    <div class="kpi" data-field="inflight">
+      <div class="kpi-label">In-flight</div>
+      <div class="kpi-value warn" data-v>{{.Live.InFlight}}</div>
+      <div class="kpi-sub">tickets awaiting report</div>
+      <div class="meter mt"><i class="amber" data-inflight-fill style="width:{{printf "%.0f" (pct .Live.InFlight .Live.LocalRemaining)}}%"></i></div>
+    </div>
+
+    <div class="kpi" data-field="queue">
+      <div class="kpi-label">Queue depth</div>
+      <div class="kpi-value {{if gt .Live.QueueDepth 0}}warn{{else}}ok{{end}}" data-v>{{.Live.QueueDepth}}</div>
+      <div class="kpi-sub">waiting for a slot</div>
+      <div class="meter mt"><i class="amber" data-queue-fill style="width:{{if gt .Live.QueueDepth 0}}100{{else}}0{{end}}%"></i></div>
+    </div>
+
+    <div class="kpi" data-field="sustained">
+      <div class="kpi-label">Sustained budget</div>
+      <div class="kpi-value" data-v><span data-sust-used>{{.Live.SustainedUsed}}</span><span class="muted" style="font-size:16px;font-weight:600"> / <span data-sust-limit>{{.Live.SustainedLimit}}</span></span></div>
+      <div class="kpi-sub">used in <b><span data-sust-window>{{.Live.SustainedWindowSec}}</span>s</b> rolling window</div>
+      <div class="kpi-sub" title="The limit starts at the configured CAS_SUSTAINED_LIMIT. A 429 halves it; each clean window adds one back. The baseline is the configured value.">baseline <b data-sust-baseline>{{.Live.SustainedBaseline}}</b> · halves on 429</div>
+      <div class="meter mt"><i class="violet" data-sust-fill style="width:{{printf "%.0f" (pct .Live.SustainedUsed .Live.SustainedLimit)}}%"></i></div>
+    </div>
+
+    <div class="kpi" data-field="lockdown">
+      <div class="kpi-label">Lockdown</div>
+      <div class="kpi-value {{if .Live.LockdownActive}}bad{{else}}ok{{end}}" data-v>{{if .Live.LockdownActive}}429{{else}}None{{end}}</div>
+      <div class="kpi-sub" data-lockdown-sub>{{if .Live.LockdownActive}}{{.Live.LockdownDisplay}}{{else}}No upstream penalty{{end}}</div>
+      <div class="meter mt"><i class="{{if .Live.LockdownActive}}red{{else}}green{{end}}" style="width:{{if .Live.LockdownActive}}100{{else}}0{{end}}%"></i></div>
+    </div>
+  </section>
+
+  <div class="grid">
+    <!-- ================= request volume ================= -->
+    <article class="card span-8">
+      <div class="card-head">
+        <div>
+          <h2>Request volume</h2>
+          <p id="traffic-sub">Last hour · 1-minute buckets</p>
+        </div>
+        <div class="chart-controls">
+          <div class="seg" id="view-seg" role="group" aria-label="Chart view">
+            <button type="button" data-view="total">Total</button>
+            <button type="button" data-view="stacked" class="active">By consumer</button>
+          </div>
+          <div class="seg" id="range-seg" role="group" aria-label="Chart range">
+            <button type="button" data-range="1h" class="active">1h</button>
+            <button type="button" data-range="6h">6h</button>
+            <button type="button" data-range="24h">24h</button>
+            <button type="button" data-range="7d">7d</button>
+            <button type="button" data-range="30d">30d</button>
+          </div>
+        </div>
+      </div>
+      <div class="chart-stats">
+        <div><span id="traffic-total">—</span><small>requests</small></div>
+        <div><span id="traffic-external">—</span><small>external API</small></div>
+        <div><span id="traffic-peak">—</span><small>peak quota / bucket</small></div>
+        <div class="err"><span id="traffic-errors">—</span><small>errors</small></div>
+        <div><span id="traffic-latency">—</span><small>avg latency</small></div>
+      </div>
+      <div class="chart-box">
+        <div id="traffic-chart" class="chart-svg" role="img" aria-label="Requests over time"></div>
+        <div class="legend-inline" id="traffic-legend"></div>
+      </div>
+      <div class="latency-block">
+        <div class="latency-head">
+          <span>Latency distribution <span class="muted">· p50 / p95 / max · log scale (ms)</span></span>
+          <span class="latency-summary" id="latency-summary">—</span>
+        </div>
+        <div id="latency-chart" class="chart-svg latency-chart" role="img" aria-label="Latency distribution over time"></div>
+        <div class="legend-inline latency-legend">
+          <span class="key"><span class="lat-swatch p50"></span>p50 median</span>
+          <span class="key"><span class="lat-swatch p95"></span>p95</span>
+          <span class="key"><span class="lat-swatch max"></span>max request</span>
+        </div>
+      </div>
+    </article>
+
+    <!-- ================= response health ================= -->
+    <article class="card span-4">
+      <div class="card-head">
+        <div>
+          <h2>Response health</h2>
+          <p id="health-sub">Last hour</p>
+        </div>
+      </div>
+      <div class="health-body">
+        <div id="health-donut" class="donut" role="img" aria-label="Response status distribution"></div>
+        <ul id="health-legend" class="legend"></ul>
+      </div>
+    </article>
+
+    <!-- ================= priority budgets ================= -->
+    <article class="card span-4">
+      <div class="card-head">
+        <div>
+          <h2>Priority budgets</h2>
+          <p>Remaining of the current policy allowance</p>
+        </div>
+        <span class="pill mute">bucket <b>{{.Live.BucketLimit}}</b></span>
+      </div>
+      <div class="budget-rows">
+        <div class="budget-row">
+          <div class="top">
+            <span class="name"><span class="sw sw-p1"></span>P1 · high</span>
+            <span class="val" data-budget-text="p1"><b>{{.Live.P1Remaining}}</b> / {{if .Live.P1Allocated}}{{.Live.P1Allocated}}{{else}}0{{end}}</span>
+          </div>
+          <div class="meter"><i class="bp1" data-budget-fill="p1" style="width:{{printf "%.0f" (pct .Live.P1Remaining .Live.P1Allocated)}}%"></i></div>
+        </div>
+        <div class="budget-row">
+          <div class="top">
+            <span class="name"><span class="sw sw-p2"></span>P2 · medium</span>
+            <span class="val" data-budget-text="p2"><b>{{.Live.P2Remaining}}</b> / {{.Live.P2Allocated}}</span>
+          </div>
+          <div class="meter"><i class="bp2" data-budget-fill="p2" style="width:{{printf "%.0f" (pct .Live.P2Remaining .Live.P2Allocated)}}%"></i></div>
+        </div>
+        <div class="budget-row">
+          <div class="top">
+            <span class="name"><span class="sw sw-p3"></span>P3 · low</span>
+            <span class="val" data-budget-text="p3"><b>{{.Live.P3Remaining}}</b> / {{.Live.P3Allocated}}</span>
+          </div>
+          <div class="meter"><i class="bp3" data-budget-fill="p3" style="width:{{printf "%.0f" (pct .Live.P3Remaining .Live.P3Allocated)}}%"></i></div>
+        </div>
+        <div class="budget-row">
+          <div class="top">
+            <span class="name"><span class="sw sw-sh"></span>Shared spill pool</span>
+            <span class="val" data-budget-text="shared"><b>{{.Live.SharedRemaining}}</b> / {{.Live.SharedAllocated}}</span>
+          </div>
+          <div class="meter"><i class="bsh" data-budget-fill="shared" style="width:{{printf "%.0f" (pct .Live.SharedRemaining .Live.SharedAllocated)}}%"></i></div>
+        </div>
+      </div>
+      <div class="budget-note">
+        <span>Lifetime upstream penalties</span>
+        <span class="pill {{if gt .Live.Penalties 0}}warn{{else}}mute{{end}}">{{.Live.Penalties}}</span>
+      </div>
+    </article>
+
+    <!-- ================= appliance activity ================= -->
+    <article class="card span-8">
+      <div class="card-head">
+        <div>
+          <h2>Appliance activity</h2>
+          <p id="appliance-sub">Last hour · stacked by priority class</p>
+        </div>
+        <div class="legend-inline" style="margin:0">
+          <span class="key"><span class="key-sq sw-p1"></span>P1</span>
+          <span class="key"><span class="key-sq sw-p2"></span>P2</span>
+          <span class="key"><span class="key-sq sw-p3"></span>P3</span>
+        </div>
+      </div>
+      <div id="appliance-bars" class="app-bars"></div>
+    </article>
+
+    <!-- ================= period comparison ================= -->
+    <article class="card span-12">
+      <div class="card-head">
+        <div>
+          <h2>Statistics by period</h2>
+          <p>Requests are counted when the upstream response is recorded</p>
+        </div>
+        <a href="/api/stats">JSON summary</a>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metric</th>
+              {{range .Periods}}<th class="num">Last {{.Label}}</th>{{end}}
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="stat-label"><b>Requests</b></td>
+              {{range .Periods}}<td class="num">{{commas .Stats.TotalRequests}}</td>{{end}}
+            </tr>
+            <tr>
+              <td class="stat-label">429 throttled</td>
+              {{range .Periods}}<td class="num {{if gt .Stats.Total429s 0}}stat-val-err{{end}}">{{commas .Stats.Total429s}}</td>{{end}}
+            </tr>
+            <tr>
+              <td class="stat-label">4xx (non-429)</td>
+              {{range .Periods}}<td class="num">{{commas .Stats.Total4xx}}</td>{{end}}
+            </tr>
+            <tr>
+              <td class="stat-label">5xx upstream</td>
+              {{range .Periods}}<td class="num">{{commas .Stats.Total5xx}}</td>{{end}}
+            </tr>
+            <tr>
+              <td class="stat-label">External API usage</td>
+              {{range .Periods}}<td class="num">{{commas .Stats.TotalLegacyUsage}}</td>{{end}}
+            </tr>
+            <tr>
+              <td class="stat-label">Avg latency</td>
+              {{range .Periods}}<td class="num">{{printf "%.0f" .Stats.AvgLatencyMs}} ms</td>{{end}}
+            </tr>
+            <tr>
+              <td class="stat-label">Throughput <span class="muted">/30s</span></td>
+              {{range .Periods}}<td class="num"><span class="bar-cell"><span class="cell-bar"><i style="width:{{printf "%.0f" .ThroughputPct}}%"></i></span>{{printf "%.1f" .ThroughputExcl}}</span></td>{{end}}
+            </tr>
+            <tr>
+              <td class="stat-label">+ external <span class="muted">/30s</span></td>
+              {{range .Periods}}<td class="num">{{printf "%.1f" .ThroughputIncl}}</td>{{end}}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <!-- ================= recent requests ================= -->
+    <article class="card span-12">
+      <div class="filter-row">
+        <div>
+          <h2>Recent requests <span class="count">{{len .Logs}}</span></h2>
+          <p class="muted" style="font-size:11.5px;margin-top:3px">Newest first · <a href="/api/logs?n=500">JSON API</a></p>
+        </div>
+        <input type="text" class="filter-input" placeholder="Filter by appliance…" data-filter="logs" aria-label="Filter recent requests by appliance">
+      </div>
+      <div class="table-wrap tall">
+        <table>
+          <thead>
+            <tr>
+              <th>Age</th><th>Appliance</th><th>Priority</th><th>Status</th>
+              <th>Latency</th><th class="num">NS rem</th><th class="num">Ext</th>
+            </tr>
+          </thead>
+          <tbody>
+          {{range .Logs}}
+            <tr data-appliance="{{.ApplianceID}}">
+              <td class="age" data-time="{{.AcquiredAt}}" title="{{clock .AcquiredAt}}">{{clock .AcquiredAt}}</td>
+              <td>{{.ApplianceID}}</td>
+              <td>
+                {{if eq .PriorityClass "P1_HIGH"}}<span class="tag p1">P1</span>
+                {{else if eq .PriorityClass "P2_MEDIUM"}}<span class="tag p2">P2</span>
+                {{else}}<span class="tag p3">P3</span>{{end}}
+              </td>
+              <td>
+                {{if .StatusCode}}
+                  {{if eq (derefInt .StatusCode) 200}}<span class="pill ok">200</span>
+                  {{else if eq (derefInt .StatusCode) 429}}<span class="pill err">429</span>
+                  {{else if ge (derefInt .StatusCode) 500}}<span class="pill violet">{{derefInt .StatusCode}}</span>
+                  {{else}}<span class="pill warn">{{derefInt .StatusCode}}</span>{{end}}
+                {{else}}<span class="pill warn">?</span>{{end}}
+              </td>
+              <td>
+                {{if .EstimatedLatencyMs}}
+                  <div class="lat">
+                    <span class="lat-track"><i style="width:{{printf "%.0f" (latPct .EstimatedLatencyMs)}}%"></i></span>
+                    <span class="num">{{printf "%.0f" (derefFloat .EstimatedLatencyMs)}} ms</span>
+                  </div>
+                {{else}}<span class="muted">—</span>{{end}}
+              </td>
+              <td class="num">{{if .NSRemaining}}{{derefInt .NSRemaining}}{{else}}—{{end}}</td>
+              <td class="num">
+                {{if .ImpliedLegacyUsage}}{{if gt (derefInt .ImpliedLegacyUsage) 0}}<span class="pill warn">{{derefInt .ImpliedLegacyUsage}}</span>{{else}}0{{end}}{{else}}—{{end}}
+              </td>
+            </tr>
+          {{else}}
+            <tr class="empty-row"><td colspan="7">No requests recorded yet</td></tr>
+          {{end}}
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <!-- ================= window detections ================= -->
+    <article class="card span-6">
+      <div class="card-head">
+        <div>
+          <h2>Window detections <span class="count">{{len .Windows}}</span></h2>
+          <p>Where each quota view came from · <a href="/api/windows">JSON</a></p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Age</th><th>Detected via</th><th>Window start</th><th>Window end</th></tr></thead>
+          <tbody>
+          {{range .Windows}}
+            <tr>
+              <td class="age" data-time="{{.LoggedAt}}" title="{{clock .LoggedAt}}">{{clock .LoggedAt}}</td>
+              <td>
+                {{if eq .DetectedVia "49_trigger"}}<span class="pill info">49 trigger</span>
+                {{else if eq .DetectedVia "ns_headers"}}<span class="pill ok">NS headers</span>
+                {{else if eq .DetectedVia "cas_window"}}<span class="pill warn">CAS window</span>
+                {{else}}<span class="pill mute">{{humanize .DetectedVia}}</span>{{end}}
+              </td>
+              <td class="muted">{{clock .WindowStart}}</td>
+              <td class="muted">{{clock .WindowEnd}}</td>
+            </tr>
+          {{else}}
+            <tr class="empty-row"><td colspan="4">No window detections yet</td></tr>
+          {{end}}
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <!-- ================= anomalies ================= -->
+    <article class="card span-6">
+      <div class="filter-row">
+        <div>
+          <h2>Anomalies <span class="count">{{len .Anomalies}}</span></h2>
+          <p class="muted" style="font-size:11.5px;margin-top:3px">Unexpected events · <a href="/api/anomalies">JSON</a></p>
+        </div>
+        <input type="text" class="filter-input" placeholder="Filter by appliance…" data-filter="anomalies" aria-label="Filter anomalies by appliance">
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Age</th><th>Event</th><th>Appliance</th><th>Detail</th></tr></thead>
+          <tbody>
+          {{range .Anomalies}}
+            <tr data-appliance="{{.ApplianceID}}">
+              <td class="age" data-time="{{.LoggedAt}}" title="{{clock .LoggedAt}}">{{clock .LoggedAt}}</td>
+              <td>
+                {{if eq .EventType "ns_exhausted"}}<span class="pill warn">ns exhausted</span>
+                {{else if eq .EventType "ticket_expired"}}<span class="pill violet">ticket expired</span>
+                {{else}}<span class="pill err">{{humanize .EventType}}</span>{{end}}
+              </td>
+              <td>{{if .ApplianceID}}{{.ApplianceID}}{{else}}—{{end}}</td>
+              <td class="muted" style="max-width:360px" title="{{.Detail}}">{{.Detail}}</td>
+            </tr>
+          {{else}}
+            <tr class="empty-row"><td colspan="4">No anomalies recorded</td></tr>
+          {{end}}
+          </tbody>
+        </table>
+      </div>
+    </article>
+  </div>
+</main>
+
+<div id="tooltip" class="tooltip" hidden></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var analytics = null;
+  var analyticsRange = '1h';
+  var analyticsLoading = false;
+  var refreshedAt = 0;
+
+  var chartView = 'stacked';
+  try {
+    var storedView = localStorage.getItem('casChartView');
+    if (storedView === 'total' || storedView === 'stacked') chartView = storedView;
+  } catch (e) { /* storage unavailable */ }
+  var SERIES_PALETTE = ['#38bdf8', '#818cf8', '#34d399', '#fbbf24', '#f472b6', '#22d3ee', '#a78bfa', '#fb923c', '#4ade80', '#f87171', '#e879f9', '#94a3b8'];
+  var seriesColors = {};
+  var colorCursor = 0;
+  function colorFor(id) {
+    if (id === 'other') return '#64748b';
+    if (!seriesColors[id]) {
+      seriesColors[id] = SERIES_PALETTE[colorCursor % SERIES_PALETTE.length];
+      colorCursor++;
+    }
+    return seriesColors[id];
+  }
+
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function fmtInt(n) { return (Number(n) || 0).toLocaleString('en-US'); }
+  function compact(n) {
+    n = Number(n) || 0;
+    if (n >= 1e9) return (n / 1e9).toFixed(1) + 'B';
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+    if (n >= 1e4) return Math.round(n / 1e3) + 'k';
+    if (n >= 1e3) {
+      var k = n / 1e3;
+      return (Math.abs(k - Math.round(k)) < 0.05 ? Math.round(k) : k.toFixed(1)) + 'k';
+    }
+    return String(Math.round(n));
+  }
+  function ago(sec) {
+    if (sec < 5) return 'just now';
+    if (sec < 60) return sec + 's ago';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+    if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
+    return Math.floor(sec / 86400) + 'd ago';
+  }
+  function bucketLabel(sec) {
+    if (!sec) return 'bucket';
+    if (sec < 60) return sec + '-second buckets';
+    if (sec < 3600) return Math.round(sec / 60) + '-minute buckets';
+    if (sec < 86400) return Math.round(sec / 3600) + '-hour buckets';
+    return Math.round(sec / 86400) + '-day buckets';
+  }
+  function niceMax(v) {
+    if (v <= 5) return 5;
+    var steps = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+    var p = Math.pow(10, Math.floor(Math.log10(v)));
+    var n = v / p;
+    for (var i = 0; i < steps.length; i++) {
+      if (n <= steps[i]) return steps[i] * p;
+    }
+    return 10 * p;
+  }
+
+  /* ---------------- tooltip ---------------- */
+  var tipEl = null;
+  function showTip(html, x, y) {
+    if (!tipEl) tipEl = document.getElementById('tooltip');
+    if (!tipEl) return;
+    tipEl.innerHTML = html;
+    tipEl.hidden = false;
+    var w = tipEl.offsetWidth, h = tipEl.offsetHeight;
+    var left = x + 16, top = y - h - 12;
+    if (left + w > window.innerWidth - 8) left = x - w - 16;
+    if (top < 8) top = y + 18;
+    tipEl.style.left = Math.max(8, left) + 'px';
+    tipEl.style.top = Math.max(8, top) + 'px';
+  }
+  function hideTip() { if (tipEl) tipEl.hidden = true; }
+
+  /* ---------------- live state ---------------- */
+  function tick() {
+    var now = Date.now();
+
+    var ring = document.querySelector('[data-ring]');
+    var countdown = document.querySelector('[data-countdown]');
+    if (ring) {
+      var end = parseInt(ring.getAttribute('data-window-end'), 10) || 0;
+      var start = parseInt(ring.getAttribute('data-window-start'), 10) || 0;
+      var circ = parseFloat(ring.getAttribute('data-circ')) || 182.2;
+      if (end > start) {
+        var total = (end - start) / 1000;
+        var rem = Math.max(0, (end - now) / 1000);
+        var frac = Math.max(0, Math.min(1, rem / total));
+        ring.style.strokeDashoffset = (circ * (1 - frac)).toFixed(1);
+        ring.classList.toggle('ring-hot', frac <= 0.35 && frac > 0.12);
+        ring.classList.toggle('ring-cold', frac <= 0.12);
+        if (countdown) countdown.textContent = rem > 0 ? (rem >= 10 ? Math.round(rem) + 's' : rem.toFixed(1) + 's') : 'refill';
+      } else {
+        ring.style.strokeDashoffset = circ;
+        ring.classList.remove('ring-hot', 'ring-cold');
+        if (countdown) countdown.textContent = '—';
+      }
+    }
+
+    $$('[data-time]').forEach(function (el) {
+      var raw = el.getAttribute('data-time');
+      if (!raw) return;
+      var d = Date.parse(raw.replace(' ', 'T'));
+      if (!isNaN(d)) el.textContent = ago(Math.max(0, Math.floor((now - d) / 1000)));
+    });
+  }
+
+  function setText(sel, value) {
+    var el = document.querySelector(sel);
+    if (el) el.textContent = value;
+  }
+  function setBudget(key, remaining, allocated) {
+    var text = document.querySelector('[data-budget-text="' + key + '"]');
+    if (text) text.innerHTML = allocated > 0 ? '<b>' + fmtInt(remaining) + '</b> / ' + fmtInt(allocated) : '—';
+    var fill = document.querySelector('[data-budget-fill="' + key + '"]');
+    if (fill) fill.style.width = allocated > 0 ? Math.max(0, Math.min(100, remaining / allocated * 100)).toFixed(0) + '%' : '0%';
+  }
+
+  function applyLive(d) {
+    var win = document.querySelector('[data-field="window"]');
+    if (win) {
+      var ring = win.querySelector('[data-ring]');
+      if (ring) {
+        ring.setAttribute('data-window-start', d.windowStartUnix || 0);
+        ring.setAttribute('data-window-end', d.windowEndUnix || 0);
+      }
+      var tag = win.querySelector('[data-window-tag]');
+      if (tag) tag.hidden = d.windowAccuracy !== 'ns';
+      setText('[data-window-total]', d.windowSec || 0);
+    }
+
+    var av = document.querySelector('[data-field="available"] [data-v]');
+    if (av) {
+      av.textContent = d.available;
+      av.className = 'kpi-value ' + (d.available > 0 ? 'ok' : 'bad');
+    }
+    setText('[data-local]', d.remaining);
+    var af = document.querySelector('[data-avail-fill]');
+    if (af) {
+      af.style.width = d.remaining > 0 ? Math.min(100, d.available / d.remaining * 100).toFixed(0) + '%' : '0%';
+      af.className = d.available > 0 ? 'green' : 'red';
+    }
+
+    var inf = document.querySelector('[data-field="inflight"] [data-v]');
+    if (inf) inf.textContent = d.inFlight;
+    var infFill = document.querySelector('[data-inflight-fill]');
+    if (infFill) infFill.style.width = d.remaining > 0 ? Math.min(100, d.inFlight / d.remaining * 100).toFixed(0) + '%' : '0%';
+
+    var q = document.querySelector('[data-field="queue"] [data-v]');
+    if (q) {
+      q.textContent = d.queueDepth;
+      q.className = 'kpi-value ' + (d.queueDepth > 0 ? 'warn' : 'ok');
+    }
+    var qFill = document.querySelector('[data-queue-fill]');
+    if (qFill) qFill.style.width = d.queueDepth > 0 ? '100%' : '0%';
+
+    setText('[data-sust-used]', d.sustainedUsed);
+    setText('[data-sust-limit]', d.sustainedLimit);
+    setText('[data-sust-baseline]', d.sustainedBaseline);
+    setText('[data-sust-window]', d.sustainedWindowSec);
+    var sf = document.querySelector('[data-sust-fill]');
+    if (sf) {
+      var p = d.sustainedLimit > 0 ? d.sustainedUsed / d.sustainedLimit * 100 : 0;
+      sf.style.width = Math.min(100, p).toFixed(0) + '%';
+      sf.className = p >= 95 ? 'red' : p >= 75 ? 'amber' : 'violet';
+    }
+
+    var lv = document.querySelector('[data-field="lockdown"] [data-v]');
+    if (lv) {
+      lv.textContent = d.lockdownActive ? '429' : 'None';
+      lv.className = 'kpi-value ' + (d.lockdownActive ? 'bad' : 'ok');
+    }
+    setText('[data-lockdown-sub]', d.lockdownActive ? d.lockdownDisplay : 'No upstream penalty');
+
+    setBudget('p1', d.p1Remaining, d.p1Allocated);
+    setBudget('p2', d.p2Remaining, d.p2Allocated);
+    setBudget('p3', d.p3Remaining, d.p3Allocated);
+    setBudget('shared', d.sharedRemaining, d.sharedAllocated);
+
+    tick();
+  }
+
+  /* ---------------- traffic chart ---------------- */
+  function renderTrafficLegend(consumers, stacked, errTotals, externalTotal) {
+    var el = document.getElementById('traffic-legend');
+    if (!el) return;
+    var html = '';
+    if (stacked && consumers.length) {
+      html += '<span class="key"><span class="key-line total-key"></span> total quota</span>';
+      consumers.forEach(function (c) {
+        html += '<span class="key"><span class="key-sq" style="background:' + colorFor(c.id) + '"></span>' + esc(c.id) + '</span>';
+      });
+    } else {
+      html += '<span class="key"><span class="key-line"></span> requests</span>';
+    }
+    if (externalTotal > 0) {
+      html += '<span class="key"><span class="key-hatch"></span> external API</span>';
+    }
+    html += '<span class="key"><span class="mk mk-429"></span>429 throttle</span>' +
+      '<span class="key"><span class="mk mk-4xx"></span>4xx client</span>' +
+      '<span class="key"><span class="mk mk-5xx"></span>5xx upstream</span>';
+    if (errTotals && errTotals.unknown > 0) {
+      html += '<span class="key"><span class="mk mk-unk"></span>other</span>';
+    }
+    el.innerHTML = html;
+  }
+
+  function renderTraffic(d) {
+    var el = document.getElementById('traffic-chart');
+    if (!el) return;
+    var pts = d.points || [];
+    var n = pts.length;
+    var consumers = (d.consumers || []).filter(function (c) {
+      return c && c.requests && c.requests.length === n && c.requests.some(function (v) { return v > 0; });
+    });
+    var stacked = chartView === 'stacked' && consumers.length > 0;
+
+    var total = 0, externalTotal = 0, peak = 0, errs = 0;
+    var latW = 0, latReqs = 0;
+    var errTotals = { throttled: 0, client: 0, server: 0, unknown: 0 };
+    var quota = new Array(n);
+    pts.forEach(function (p, i) {
+      var ext = p.external || 0;
+      total += p.requests;
+      externalTotal += ext;
+      quota[i] = p.requests + ext;
+      errs += p.errors;
+      errTotals.throttled += p.throttled || 0;
+      errTotals.client += p.client || 0;
+      errTotals.server += p.server || 0;
+      errTotals.unknown += p.unknown || 0;
+      // Only buckets with a measured latency contribute to the average.
+      if (p.latencyMs > 0) {
+        latW += p.latencyMs * p.requests;
+        latReqs += p.requests;
+      }
+      if (quota[i] > peak) peak = quota[i];
+    });
+    var avgLat = latReqs > 0 ? latW / latReqs : 0;
+
+    setText('#traffic-total', compact(total));
+    setText('#traffic-external', compact(externalTotal));
+    setText('#traffic-peak', fmtInt(peak));
+    setText('#traffic-errors', fmtInt(errs));
+    setText('#traffic-latency', latReqs > 0 ? Math.round(avgLat) + ' ms' : '—');
+    var sub = document.getElementById('traffic-sub');
+    if (sub) {
+      sub.textContent = (d.label || 'Selected range') + ' · ' +
+        (stacked ? 'stacked by consumer' : 'total requests') + ' + external quota · ' + bucketLabel(d.bucketSeconds);
+    }
+    var peakSmall = document.querySelector('#traffic-peak + small');
+    if (peakSmall) peakSmall.textContent = 'peak quota / ' + bucketLabel(d.bucketSeconds).replace(' buckets', '');
+    renderTrafficLegend(consumers, stacked, errTotals, externalTotal);
+
+    if (!n) {
+      el.innerHTML = '<div class="chart-empty">No traffic data for this range</div>';
+      return;
+    }
+
+    var W = 960;
+    var cw = el.clientWidth || W;
+    var svgScale = W / cw;
+    var narrow = cw < 520;
+    var H = narrow ? 420 : 300;
+    var L = narrow ? 86 : 46;
+    var R = 16, T = narrow ? 18 : 16, B = narrow ? 46 : 30;
+    var axisFont = 10.5 * svgScale;
+    var iw = W - L - R, ih = H - T - B;
+    var yMax = niceMax(peak * 1.12);
+    function x(i) { return n <= 1 ? L + iw / 2 : L + iw * i / (n - 1); }
+    function y(v) { return T + ih - (v / yMax) * ih; }
+    function linePath(values) {
+      var path = '';
+      values.forEach(function (v, i) {
+        path += (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1) + ' ';
+      });
+      return path;
+    }
+    function bandPath(upper, lower) {
+      var path = '';
+      upper.forEach(function (v, i) { path += (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1) + ' '; });
+      for (var i = lower.length - 1; i >= 0; i--) {
+        path += 'L' + x(i).toFixed(1) + ' ' + y(lower[i]).toFixed(1) + ' ';
+      }
+      return path + 'Z';
+    }
+
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="--axis-font:' + axisFont.toFixed(1) + 'px" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Request volume">';
+    svg += '<defs><linearGradient id="trafficGrad" x1="0" y1="0" x2="0" y2="1">';
+    svg += '<stop offset="0%" stop-color="#38bdf8" stop-opacity=".34"/>';
+    svg += '<stop offset="100%" stop-color="#38bdf8" stop-opacity=".02"/>';
+    svg += '</linearGradient>';
+    svg += '<pattern id="extHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">';
+    svg += '<rect width="6" height="6" fill="#f472b6" fill-opacity=".16"/>';
+    svg += '<line x1="0" y1="0" x2="0" y2="6" stroke="#f472b6" stroke-width="1.6" stroke-opacity=".8"/>';
+    svg += '</pattern></defs>';
+
+    for (var g = 0; g <= 5; g++) {
+      var gy = T + ih * g / 5;
+      var gv = yMax * (1 - g / 5);
+      svg += '<line class="grid-line" x1="' + L + '" y1="' + gy.toFixed(1) + '" x2="' + (W - R) + '" y2="' + gy.toFixed(1) + '"/>';
+      svg += '<text class="axis-label" x="' + (L - 8) + '" y="' + (gy + 3.5).toFixed(1) + '" text-anchor="end">' + compact(gv) + '</text>';
+    }
+
+    var ticks = n > 1 ? (narrow ? 4 : Math.min(6, n)) : 1;
+    for (var k = 0; k < ticks; k++) {
+      var idx = Math.round((n - 1) * k / Math.max(1, ticks - 1));
+      var t = new Date(pts[idx].t * 1000);
+      var label = (d.bucketSeconds >= 86400)
+        ? t.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+        : t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      var anchor = k === 0 ? 'start' : k === ticks - 1 ? 'end' : 'middle';
+      svg += '<text class="axis-label" x="' + x(idx).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="' + anchor + '">' + esc(label) + '</text>';
+    }
+
+    if (stacked) {
+      var cumulative = new Array(n).fill(0);
+      consumers.forEach(function (c) {
+        var lower = cumulative.slice(0);
+        for (var i = 0; i < n; i++) cumulative[i] += c.requests[i] || 0;
+        var color = colorFor(c.id);
+        svg += '<path d="' + bandPath(cumulative, lower) + '" fill="' + color + '" fill-opacity=".17" ' +
+          'stroke="' + color + '" stroke-opacity=".85" stroke-width="1.2" stroke-linejoin="round"/>';
+      });
+      // External consumption is not one of our appliances, so give it a
+      // hatched band above the internal stack. It counts against the same quota.
+      svg += '<path d="' + bandPath(quota, cumulative) + '" fill="url(#extHatch)" ' +
+        'stroke="#f472b6" stroke-width="1.2" stroke-dasharray="3 3" stroke-opacity=".9"/>';
+      svg += '<path class="req-line total-line" d="' + linePath(quota) + '"/>';
+    } else {
+      var totalValues = pts.map(function (p) { return p.requests; });
+      var line = linePath(totalValues);
+      var area = line + 'L' + x(n - 1).toFixed(1) + ' ' + (T + ih) + ' L' + x(0).toFixed(1) + ' ' + (T + ih) + ' Z';
+      svg += '<path d="' + area + '" fill="url(#trafficGrad)"/>';
+      svg += '<path class="req-line" d="' + line + '"/>';
+      svg += '<path d="' + bandPath(quota, totalValues) + '" fill="url(#extHatch)" ' +
+        'stroke="#f472b6" stroke-width="1.2" stroke-dasharray="3 3" stroke-opacity=".9"/>';
+    }
+
+    var errR = Math.max(3.1, svgScale * 2.0);
+    var markerScale = errR / 3.1;
+    pts.forEach(function (p, i) {
+      var kinds = [];
+      if (p.throttled > 0) kinds.push('429');
+      if (p.client > 0) kinds.push('4xx');
+      if (p.server > 0) kinds.push('5xx');
+      if (p.unknown > 0) kinds.push('unk');
+      var cy = y(p.requests);
+      var cys = cy.toFixed(1);
+      kinds.forEach(function (kind, k) {
+        var cx = x(i);
+        if (kinds.length > 1) {
+          var offset = (k - (kinds.length - 1) / 2) * 4.4 * markerScale;
+          cx = Math.max(L + errR, Math.min(W - R - errR, cx + offset));
+        }
+        var mx = cx.toFixed(1);
+        if (kind === '429') {
+          svg += '<circle class="err-429" cx="' + mx + '" cy="' + cys + '" r="' + errR.toFixed(1) + '"/>';
+        } else if (kind === '4xx') {
+          svg += '<rect class="err-4xx" x="' + (cx - 2.4 * markerScale).toFixed(1) + '" y="' + (cy - 2.4 * markerScale).toFixed(1) + '" width="' + (4.8 * markerScale).toFixed(1) + '" height="' + (4.8 * markerScale).toFixed(1) + '" rx="' + (0.8 * markerScale).toFixed(1) + '" transform="rotate(45 ' + mx + ' ' + cys + ')"/>';
+        } else if (kind === '5xx') {
+          svg += '<rect class="err-5xx" x="' + (cx - 2.3 * markerScale).toFixed(1) + '" y="' + (cy - 2.3 * markerScale).toFixed(1) + '" width="' + (4.6 * markerScale).toFixed(1) + '" height="' + (4.6 * markerScale).toFixed(1) + '" rx="' + (0.8 * markerScale).toFixed(1) + '"/>';
+        } else {
+          svg += '<circle class="err-unk" cx="' + mx + '" cy="' + cys + '" r="' + (2.7 * markerScale).toFixed(1) + '"/>';
+        }
+      });
+    });
+
+    svg += '<line class="crosshair" id="traffic-cross" x1="0" x2="0" y1="' + T + '" y2="' + (T + ih) + '" style="display:none"/>';
+    svg += '</svg>';
+    el.innerHTML = svg;
+
+    var svgEl = el.querySelector('svg');
+    if (!svgEl) return;
+    var cross = document.getElementById('traffic-cross');
+
+    svgEl.addEventListener('mousemove', function (ev) {
+      var rect = svgEl.getBoundingClientRect();
+      if (!rect.width) return;
+      var vx = (ev.clientX - rect.left) * (W / rect.width);
+      var i = Math.round((vx - L) / iw * (n - 1));
+      if (i < 0) i = 0;
+      if (i > n - 1) i = n - 1;
+      var p = pts[i];
+      if (cross) {
+        cross.setAttribute('x1', x(i));
+        cross.setAttribute('x2', x(i));
+        cross.style.display = '';
+      }
+      var latencyCross = document.getElementById('latency-cross');
+      if (latencyCross) {
+        latencyCross.setAttribute('x1', x(i));
+        latencyCross.setAttribute('x2', x(i));
+        latencyCross.style.display = '';
+      }
+      var when = new Date(p.t * 1000);
+      var whenStr = when.toLocaleString([], {
+        month: 'short', day: 'numeric',
+        hour: '2-digit', minute: '2-digit'
+      });
+      var html = '<div class="t-head">' + esc(whenStr) + '</div>' +
+        '<div class="t-row"><span>requests</span><b>' + fmtInt(p.requests) + '</b></div>' +
+        '<div class="t-row"><span><span class="t-sw" style="background:#f472b6"></span>external API</span><b>' + fmtInt(p.external || 0) + '</b></div>' +
+        '<div class="t-row"><span>total quota</span><b>' + fmtInt(p.requests + (p.external || 0)) + '</b></div>' +
+        '<div class="t-row"><span>errors</span><b class="' + (p.errors ? 'red' : '') + '">' + fmtInt(p.errors) + '</b></div>' +
+        '<div class="t-row"><span>avg latency</span><b>' + (p.latencyMs > 0 ? Math.round(p.latencyMs) + ' ms' : '—') + '</b></div>';
+      if (p.errors) {
+        html += '<div class="t-sep"></div>';
+        if (p.throttled) {
+          html += '<div class="t-row"><span><span class="t-sw" style="background:#f87171;border-radius:50%"></span>429 throttled</span><b>' + fmtInt(p.throttled) + '</b></div>';
+        }
+        if (p.client) {
+          html += '<div class="t-row"><span><span class="t-sw" style="background:#fbbf24"></span>4xx client</span><b>' + fmtInt(p.client) + '</b></div>';
+        }
+        if (p.server) {
+          html += '<div class="t-row"><span><span class="t-sw" style="background:#a78bfa"></span>5xx upstream</span><b>' + fmtInt(p.server) + '</b></div>';
+        }
+        if (p.unknown) {
+          html += '<div class="t-row"><span><span class="t-sw" style="background:transparent;border:1px solid #94a3b8"></span>other / unknown</span><b>' + fmtInt(p.unknown) + '</b></div>';
+        }
+      }
+      if (stacked) {
+        html += '<div class="t-sep"></div>';
+        consumers.forEach(function (c) {
+          var v = c.requests[i] || 0;
+          if (!v) return;
+          html += '<div class="t-row"><span><span class="t-sw" style="background:' + colorFor(c.id) + '"></span>' +
+            esc(c.id) + '</span><b>' + fmtInt(v) + '</b></div>';
+        });
+      }
+      showTip(html, ev.clientX, ev.clientY);
+    });
+    svgEl.addEventListener('mouseleave', function () {
+      if (cross) cross.style.display = 'none';
+      var latencyCross = document.getElementById('latency-cross');
+      if (latencyCross) latencyCross.style.display = 'none';
+      hideTip();
+    });
+  }
+
+  /* ---------------- health donut ---------------- */
+  function renderHealth(d) {
+    var el = document.getElementById('health-donut');
+    var legend = document.getElementById('health-legend');
+    if (!el) return;
+    var s = d.statuses || {};
+    var segs = [
+      { name: '2xx success', v: s.ok || 0, c: '#34d399' },
+      { name: '429 throttled', v: s.throttled || 0, c: '#f87171' },
+      { name: '4xx client', v: s.client || 0, c: '#fbbf24' },
+      { name: '5xx upstream', v: s.server || 0, c: '#a78bfa' },
+      { name: 'unknown', v: s.unknown || 0, c: '#64748b' }
+    ];
+    var total = segs.reduce(function (a, x) { return a + x.v; }, 0);
+    var okPct = total ? (s.ok || 0) / total * 100 : 0;
+
+    var R = 54, circ = 2 * Math.PI * R;
+    var off = 0;
+    var svg = '<svg viewBox="0 0 150 150" role="img" aria-label="Response status distribution">';
+    svg += '<circle cx="75" cy="75" r="' + R + '" fill="none" stroke="#1a2231" stroke-width="14"/>';
+    if (total > 0) {
+      segs.forEach(function (seg) {
+        if (!seg.v) return;
+        var len = seg.v / total * circ;
+        var gap = len > 4 ? 2 : 0;
+        var draw = Math.max(0, len - gap);
+        svg += '<circle cx="75" cy="75" r="' + R + '" fill="none" stroke="' + seg.c + '" stroke-width="14" ' +
+          'stroke-dasharray="' + draw.toFixed(2) + ' ' + (circ - draw).toFixed(2) + '" ' +
+          'stroke-dashoffset="' + (-off).toFixed(2) + '" transform="rotate(-90 75 75)"/>';
+        off += len;
+      });
+    }
+    svg += '<text class="donut-big" x="75" y="74" text-anchor="middle">' + (total ? okPct.toFixed(1) + '%' : '—') + '</text>';
+    svg += '<text class="donut-small" x="75" y="91" text-anchor="middle">success</text>';
+    svg += '</svg>';
+    el.innerHTML = svg;
+
+    var sub = document.getElementById('health-sub');
+    if (sub) sub.textContent = (d.label || 'Selected range') + ' · ' + fmtInt(total) + ' responses';
+
+    if (legend) {
+      legend.innerHTML = segs.map(function (seg) {
+        var p = total ? seg.v / total * 100 : 0;
+        return '<li><span class="sw" style="background:' + seg.c + '"></span>' +
+          '<span class="name">' + seg.name + '</span>' +
+          '<b>' + compact(seg.v) + '</b><em>' + (total ? p.toFixed(1) + '%' : '—') + '</em></li>';
+      }).join('');
+    }
+  }
+
+  /* ---------------- appliance bars ---------------- */
+  function renderAppliances(d) {
+    var el = document.getElementById('appliance-bars');
+    if (!el) return;
+    var apps = (d.appliances || []).slice().sort(function (a, b) { return b.requests - a.requests; });
+    var totalReq = apps.reduce(function (a, x) { return a + x.requests; }, 0);
+    var sub = document.getElementById('appliance-sub');
+    if (sub) {
+      sub.textContent = (d.label || 'Selected range') + ' · ' + apps.length + ' appliance' + (apps.length === 1 ? '' : 's') + ' · ' + fmtInt(totalReq) + ' requests';
+    }
+    if (!apps.length) {
+      el.innerHTML = '<div class="app-empty">No appliance activity in this range</div>';
+      return;
+    }
+    var max = Math.max.apply(null, apps.map(function (a) { return a.requests; })) || 1;
+    el.innerHTML = apps.map(function (a) {
+      var tot = Math.max(1, a.requests);
+      var p1 = a.p1 || 0, p2 = a.p2 || 0, p3 = a.p3 || 0;
+      var known = p1 + p2 + p3;
+      var un = Math.max(0, tot - known);
+      var fill = Math.max(1.5, a.requests / max * 100);
+      var segs = '';
+      if (p1) segs += '<span class="app-seg seg-p1" style="width:' + (p1 / tot * 100).toFixed(2) + '%"></span>';
+      if (p2) segs += '<span class="app-seg seg-p2" style="width:' + (p2 / tot * 100).toFixed(2) + '%"></span>';
+      if (p3) segs += '<span class="app-seg seg-p3" style="width:' + (p3 / tot * 100).toFixed(2) + '%"></span>';
+      if (un) segs += '<span class="app-seg seg-un" style="width:' + (un / tot * 100).toFixed(2) + '%"></span>';
+      var meta = '<b>' + fmtInt(a.requests) + '</b> req · ' + Math.round(a.latencyMs || 0) + ' ms';
+      if (a.errors) meta += ' · <span class="err">' + fmtInt(a.errors) + ' err</span>';
+      var title = a.id + ' · ' + fmtInt(a.requests) + ' requests · P1 ' + p1 + ' · P2 ' + p2 + ' · P3 ' + p3;
+      return '<div class="app-row">' +
+        '<div class="app-name" title="' + esc(a.id) + '">' + esc(a.id) + '</div>' +
+        '<div class="app-track" title="' + esc(title) + '">' +
+        '<div class="app-fill" style="width:' + fill.toFixed(2) + '%">' + segs + '</div>' +
+        '<div class="app-meta">' + meta + '</div>' +
+        '</div></div>';
+    }).join('');
+  }
+
+  function fmtMs(v) {
+    v = Math.round(Number(v) || 0);
+    if (v >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + ' s';
+    return v + ' ms';
+  }
+
+  var LAT_LOG_TICKS = [10, 30, 100, 300, 1000, 3000, 10000, 20000, 30000, 50000, 100000, 300000, 1000000];
+
+  function renderLatency(d) {
+    var el = document.getElementById('latency-chart');
+    if (!el) return;
+    var pts = d.points || [];
+    var n = pts.length;
+    var p95Peak = 0, maxAll = 0, valid = 0;
+    pts.forEach(function (p) {
+      if (p.requests > 0 && p.p50Ms > 0) valid++;
+      if (p.p95Ms > p95Peak) p95Peak = p.p95Ms || 0;
+      if (p.maxMs > maxAll) maxAll = p.maxMs || 0;
+    });
+    var summary = document.getElementById('latency-summary');
+    if (summary) {
+      summary.textContent = valid > 0
+        ? 'p95 peak ' + fmtMs(p95Peak) + ' · max ' + fmtMs(maxAll)
+        : 'no data';
+    }
+
+    if (!n || valid === 0 || maxAll <= 0) {
+      el.innerHTML = '<div class="chart-empty">No latency data for this range</div>';
+      return;
+    }
+
+    var W = 960;
+    var cw = el.clientWidth || W;
+    var svgScale = W / cw;
+    var narrow = cw < 520;
+    var H = narrow ? 260 : 136;
+    var L = narrow ? 122 : 46;
+    var R = 16, T = 10, B = 12;
+    var axisFont = 10.5 * svgScale;
+    var iw = W - L - R, ih = H - T - B;
+    var logMin = 10;
+    var logMax = LAT_LOG_TICKS[LAT_LOG_TICKS.length - 1];
+    for (var li = 0; li < LAT_LOG_TICKS.length; li++) {
+      if (LAT_LOG_TICKS[li] >= Math.max(maxAll * 1.02, 100)) { logMax = LAT_LOG_TICKS[li]; break; }
+    }
+    function x(i) { return n <= 1 ? L + iw / 2 : L + iw * i / (n - 1); }
+    function y(v) {
+      var clamped = Math.max(logMin, Math.min(logMax, v));
+      var t = (Math.log(clamped) - Math.log(logMin)) / (Math.log(logMax) - Math.log(logMin));
+      return T + ih - t * ih;
+    }
+
+    // A bucket with no requests (or no measured latency) is a gap, not a zero.
+    var runs = [], run = [];
+    pts.forEach(function (p, i) {
+      if (p.requests > 0 && p.p50Ms > 0) {
+        run.push({ i: i, p50: p.p50Ms, p95: Math.max(p.p95Ms || 0, p.p50Ms), max: Math.max(p.maxMs || 0, p.p95Ms || 0) });
+      } else if (run.length) {
+        runs.push(run);
+        run = [];
+      }
+    });
+    if (run.length) runs.push(run);
+
+    var p50Path = '', p95Path = '', bandPath = '', maxPath = '', maxDots = '';
+    runs.forEach(function (seg) {
+      var d50 = '', d95 = '', dmax = '', band = '';
+      seg.forEach(function (pt, k) {
+        var xs = x(pt.i).toFixed(1);
+        d50 += (k ? 'L' : 'M') + xs + ' ' + y(pt.p50).toFixed(1) + ' ';
+        d95 += (k ? 'L' : 'M') + xs + ' ' + y(pt.p95).toFixed(1) + ' ';
+        dmax += (k ? 'L' : 'M') + xs + ' ' + y(pt.max).toFixed(1) + ' ';
+        if (pt.max > pt.p95 * 1.05) {
+          maxDots += '<circle class="lat-max-dot" cx="' + xs + '" cy="' + y(pt.max).toFixed(1) + '" r="' + Math.max(2.3, svgScale * 2.2).toFixed(1) + '"/>';
+        }
+      });
+      // Band between the median and p95.
+      band = d95;
+      for (var k = seg.length - 1; k >= 0; k--) {
+        band += 'L' + x(seg[k].i).toFixed(1) + ' ' + y(seg[k].p50).toFixed(1) + ' ';
+      }
+      band += 'Z';
+      p50Path += d50;
+      p95Path += d95;
+      maxPath += dmax;
+      bandPath += band + ' ';
+    });
+
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="--axis-font:' + axisFont.toFixed(1) + 'px" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Latency distribution over time">';
+    for (var ti = 0; ti < LAT_LOG_TICKS.length; ti++) {
+      var tv = LAT_LOG_TICKS[ti];
+      if (tv < logMin || tv > logMax) continue;
+      if (ti > 0 && tv !== logMax && Math.log10(tv) % 1 !== 0) continue;
+      var gy = y(tv);
+      svg += '<line class="grid-line" x1="' + L + '" y1="' + gy.toFixed(1) + '" x2="' + (W - R) + '" y2="' + gy.toFixed(1) + '"/>';
+      svg += '<text class="axis-label" x="' + (L - 8) + '" y="' + (gy + 3.5).toFixed(1) + '" text-anchor="end">' + fmtMs(tv) + '</text>';
+    }
+
+    svg += '<path d="' + bandPath + '" fill="#fbbf24" fill-opacity=".10"/>';
+    svg += '<path class="lat-p95" d="' + p95Path + '"/>';
+    svg += '<path class="lat-max-line" d="' + maxPath + '"/>';
+    svg += '<path class="lat-line" d="' + p50Path + '"/>';
+    svg += maxDots;
+    svg += '<line class="crosshair" id="latency-cross" x1="0" x2="0" y1="' + T + '" y2="' + (T + ih) + '" style="display:none"/>';
+    svg += '</svg>';
+    el.innerHTML = svg;
+
+    var svgEl = el.querySelector('svg');
+    if (!svgEl) return;
+    var cross = document.getElementById('latency-cross');
+
+    function showCross(i) {
+      if (cross) {
+        cross.setAttribute('x1', x(i));
+        cross.setAttribute('x2', x(i));
+        cross.style.display = '';
+      }
+      var trafficCross = document.getElementById('traffic-cross');
+      if (trafficCross) {
+        trafficCross.setAttribute('x1', x(i));
+        trafficCross.setAttribute('x2', x(i));
+        trafficCross.style.display = '';
+      }
+    }
+
+    svgEl.addEventListener('mousemove', function (ev) {
+      var rect = svgEl.getBoundingClientRect();
+      if (!rect.width) return;
+      var vx = (ev.clientX - rect.left) * (W / rect.width);
+      var i = Math.round((vx - L) / iw * (n - 1));
+      if (i < 0) i = 0;
+      if (i > n - 1) i = n - 1;
+      var p = pts[i];
+      showCross(i);
+      var when = new Date(p.t * 1000);
+      var whenStr = when.toLocaleString([], {
+        month: 'short', day: 'numeric',
+        hour: '2-digit', minute: '2-digit'
+      });
+      var latReady = p.requests > 0 && p.p50Ms > 0;
+      var html = '<div class="t-head">' + esc(whenStr) + '</div>' +
+        '<div class="t-row"><span>p50 median</span><b>' + (latReady ? fmtMs(p.p50Ms) : '—') + '</b></div>' +
+        '<div class="t-row"><span>p95</span><b>' + (latReady ? fmtMs(p.p95Ms) : '—') + '</b></div>' +
+        '<div class="t-row"><span>max</span><b class="' + (latReady && p.maxMs > p.p95Ms * 1.05 ? 'red' : '') + '">' + (latReady ? fmtMs(p.maxMs) : '—') + '</b></div>' +
+        '<div class="t-row"><span>requests</span><b>' + fmtInt(p.requests) + '</b></div>' +
+        '<div class="t-row"><span>errors</span><b class="' + (p.errors ? 'red' : '') + '">' + fmtInt(p.errors) + '</b></div>';
+      showTip(html, ev.clientX, ev.clientY);
+    });
+    svgEl.addEventListener('mouseleave', function () {
+      if (cross) cross.style.display = 'none';
+      var trafficCross = document.getElementById('traffic-cross');
+      if (trafficCross) trafficCross.style.display = 'none';
+      hideTip();
+    });
+  }
+
+  function renderAllCharts(d) {
+    updateViewButtons();
+    renderTraffic(d);
+    renderLatency(d);
+    renderHealth(d);
+    renderAppliances(d);
+  }
+
+  function updateRangeButtons() {
+    $$('#range-seg button').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-range') === analyticsRange);
+    });
+  }
+
+  function updateViewButtons() {
+    $$('#view-seg button').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-view') === chartView);
+    });
+  }
+
+  function bindView() {
+    $$('#view-seg button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        chartView = b.getAttribute('data-view');
+        try { localStorage.setItem('casChartView', chartView); } catch (e) { /* ignore */ }
+        updateViewButtons();
+        if (analytics) renderTraffic(analytics);
+      });
+    });
+  }
+
+  function loadAnalytics(range, force) {
+    if (range) analyticsRange = range;
+    updateRangeButtons();
+    if (analyticsLoading && !force) return;
+    analyticsLoading = true;
+    var want = analyticsRange;
+    var q = '?range=' + encodeURIComponent(want);
+    var filter = document.querySelector('[data-appliance-filter]');
+    if (filter && filter.value) q += '&appliance=' + encodeURIComponent(filter.value);
+    fetch('/api/analytics' + q, { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); })
+      .then(function (d) {
+        analyticsLoading = false;
+        if (want !== analyticsRange) return;
+        analytics = d;
+        renderAllCharts(d);
+      })
+      .catch(function () {
+        analyticsLoading = false;
+        var el = document.getElementById('traffic-chart');
+        if (el && !el.querySelector('svg')) el.innerHTML = '<div class="chart-empty">Unable to load analytics</div>';
+      });
+  }
+
+  function renderCached() {
+    if (analytics) renderAllCharts(analytics);
+    updateRangeButtons();
+    updateViewButtons();
+  }
+
+  function bindRange() {
+    $$('#range-seg button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        loadAnalytics(b.getAttribute('data-range'), true);
+      });
+    });
+  }
+
+  /* ---------------- table filters ---------------- */
+  function setupFilters() {
+    $$('.filter-input').forEach(function (inp) {
+      var h = function () {
+        var v = inp.value.toLowerCase();
+        var card = inp.closest('.card');
+        if (!card) return;
+        $$('tbody tr[data-appliance]', card).forEach(function (row) {
+          row.style.display = row.getAttribute('data-appliance').toLowerCase().indexOf(v) !== -1 ? '' : 'none';
+        });
+      };
+      inp.removeEventListener('input', inp._filter);
+      inp._filter = h;
+      inp.addEventListener('input', h);
+    });
+  }
+
+  /* ---------------- periodic refresh ---------------- */
+  function stamp() {
+    refreshedAt = Date.now();
+    var el = document.getElementById('updated-at');
+    if (el) el.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function refreshMain() {
+    var vals = {};
+    $$('.filter-input').forEach(function (i) {
+      var k = i.getAttribute('data-filter');
+      if (k) vals[k] = i.value;
+    });
+    var scrolls = $$('.table-wrap, .app-bars').map(function (el) { return el.scrollTop; });
+    fetch('/dashboard' + window.location.search, { cache: 'no-store' })
+      .then(function (r) { return r.text(); })
+      .then(function (h) {
+        var m = h.match(/<main>([\s\S]*)<\/main>/i);
+        if (!m) return;
+        var main = document.querySelector('main');
+        if (!main) return;
+        main.innerHTML = m[1];
+        $$('.table-wrap, .app-bars').forEach(function (el, i) {
+          if (scrolls[i]) el.scrollTop = scrolls[i];
+        });
+        $$('.filter-input').forEach(function (i) {
+          var k = i.getAttribute('data-filter');
+          if (k && vals[k]) { i.value = vals[k]; i.dispatchEvent(new Event('input')); }
+        });
+        tick();
+        setupFilters();
+        bindRange();
+        bindView();
+        renderCached();
+        stamp();
+        loadAnalytics(analyticsRange, true);
+      })
+      .catch(function () {});
+  }
+
+  /* ---------------- live stream ---------------- */
+  function startStream() {
+    if (!window.EventSource) return;
+    var pending = null;
+    var timer = null;
+    var es = new EventSource('/api/events');
+    es.addEventListener('live', function (e) {
+      try { pending = JSON.parse(e.data); } catch (err) { return; }
+      if (timer) return;
+      // Requests finish in bursts; repaint the live strip at most twice a second.
+      timer = setTimeout(function () {
+        timer = null;
+        if (pending) applyLive(pending);
+      }, 500);
+    });
+  }
+
+  /* ---------------- boot ---------------- */
+  function boot() {
+    tick();
+    setupFilters();
+    bindRange();
+    bindView();
+    updateRangeButtons();
+    updateViewButtons();
+    stamp();
+    loadAnalytics('1h', true);
+    startStream();
+    setInterval(tick, 1000);
+    setInterval(refreshMain, 30000);
+
+    // Re-measure the SVG text on orientation changes and responsive resizes.
+    var resizeTimer = null;
+    window.addEventListener('resize', function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        if (analytics) {
+          renderTraffic(analytics);
+          renderLatency(analytics);
+        }
+      }, 200);
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>

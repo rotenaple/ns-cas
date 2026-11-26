@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"sort"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -57,9 +58,9 @@ CREATE TABLE IF NOT EXISTS anomaly_log (
 
 // DB wraps *sql.DB with prepared statements for hot-path inserts.
 type DB struct {
-	db           *sql.DB
-	insertLog    *sql.Stmt
-	insertWindow *sql.Stmt
+	db            *sql.DB
+	insertLog     *sql.Stmt
+	insertWindow  *sql.Stmt
 	insertAnomaly *sql.Stmt
 }
 
@@ -118,19 +119,19 @@ func (d *DB) Close() {
 
 // LogEntry is the data written for each completed API request.
 type LogEntry struct {
-	Token               string
-	ApplianceID         string
-	PriorityClass       string
-	QueuedAt            time.Time
-	AcquiredAt          time.Time
-	APISentAt           time.Time
-	APIRecvAt           time.Time
-	NSRemaining         int
-	NSReset             int
-	StatusCode          int
-	EstimatedLatencyMs  float64
-	ExpectedRemaining   int
-	ImpliedLegacyUsage  int
+	Token              string
+	ApplianceID        string
+	PriorityClass      string
+	QueuedAt           time.Time
+	AcquiredAt         time.Time
+	APISentAt          time.Time
+	APIRecvAt          time.Time
+	NSRemaining        int
+	NSReset            int
+	StatusCode         int
+	EstimatedLatencyMs float64
+	ExpectedRemaining  int
+	ImpliedLegacyUsage int
 }
 
 // WriteLog persists a completed request record. It is called from a background goroutine.
@@ -187,20 +188,20 @@ func nullableTime(t time.Time) interface{} {
 
 // RecentLog is a row returned by the dashboard's recent-requests query.
 type RecentLog struct {
-	ID                  int64
-	Token               string
-	ApplianceID         string
-	PriorityClass       string
-	QueuedAt            string
-	AcquiredAt          string
-	APISentAt           string
-	APIRecvAt           string
-	NSRemaining         *int
-	NSReset             *int
-	StatusCode          *int
-	EstimatedLatencyMs  *float64
-	ExpectedRemaining   *int
-	ImpliedLegacyUsage  *int
+	ID                 int64
+	Token              string
+	ApplianceID        string
+	PriorityClass      string
+	QueuedAt           string
+	AcquiredAt         string
+	APISentAt          string
+	APIRecvAt          string
+	NSRemaining        *int
+	NSReset            *int
+	StatusCode         *int
+	EstimatedLatencyMs *float64
+	ExpectedRemaining  *int
+	ImpliedLegacyUsage *int
 }
 
 // QueryRecentLogs returns the n most recent rows from api_logs.
@@ -384,4 +385,327 @@ func (d *DB) QueryDistinctAppliances() ([]string, error) {
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// ---- Graphical dashboard queries ----
+
+// SeriesPoint is one bucket in the request-volume time series.
+type SeriesPoint struct {
+	T         int64   `json:"t"` // bucket start, unix seconds
+	Requests  int64   `json:"requests"`
+	External  int64   `json:"external"`  // quota consumed by uncoordinated clients
+	Errors    int64   `json:"errors"`    // total non-2xx in this bucket
+	Throttled int64   `json:"throttled"` // 429 from NationStates
+	Client    int64   `json:"client"`    // 4xx other than 429
+	Server    int64   `json:"server"`    // 5xx
+	Unknown   int64   `json:"unknown"`   // no response / unexpected status
+	LatencyMs float64 `json:"latencyMs"`
+	P50Ms     float64 `json:"p50Ms"`
+	P95Ms     float64 `json:"p95Ms"`
+	MaxMs     float64 `json:"maxMs"`
+}
+
+// ConsumerSeries is one appliance's per-bucket request counts, aligned with the
+// Points slice it is returned alongside.
+type ConsumerSeries struct {
+	ApplianceID string  `json:"id"`
+	Requests    []int64 `json:"requests"`
+}
+
+// SeriesResult is a request-volume time series plus its per-consumer breakdown.
+type SeriesResult struct {
+	Points    []SeriesPoint
+	Consumers []ConsumerSeries
+}
+
+// maxConsumerSeries caps how many appliance series are returned. The smallest
+// appliances are folded into an "other" series so the stacked chart stays
+// readable; the appliance activity card still shows every appliance.
+const maxConsumerSeries = 8
+
+// QuerySeries buckets api_logs into bucketSec-second buckets and returns
+// exactly `buckets` points ending with the current bucket. Empty buckets are
+// filled with zeroes so charts have a continuous x-axis. The per-appliance
+// breakdown is produced in the same scan. An optional appliance filter narrows
+// the result.
+func (d *DB) QuerySeries(buckets int, bucketSec int64, appliance string) (SeriesResult, error) {
+	if buckets <= 0 || bucketSec <= 0 {
+		return SeriesResult{}, nil
+	}
+
+	last := time.Now().UTC().Unix() / bucketSec * bucketSec
+	start := last - int64(buckets-1)*bucketSec
+
+	query := `
+		SELECT CAST(strftime('%s', api_recv_at) AS INTEGER) / ? * ? AS bucket,
+		       appliance_id,
+		       COUNT(*),
+		       COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 500 AND status_code <> 429 THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN status_code IS NULL OR status_code < 200 OR (status_code >= 300 AND status_code < 400) OR status_code >= 600 THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(implied_legacy_usage),0),
+		       COALESCE(SUM(estimated_latency_ms),0)
+		FROM api_logs
+		WHERE api_recv_at >= ?`
+	args := []interface{}{bucketSec, bucketSec, time.Unix(start, 0).UTC()}
+	if appliance != "" {
+		query += " AND appliance_id = ?"
+		args = append(args, appliance)
+	}
+	query += " GROUP BY bucket, appliance_id ORDER BY bucket"
+
+	rows, err := d.db.Query(query, args...)
+	if err != nil {
+		return SeriesResult{}, err
+	}
+	defer rows.Close()
+
+	res := SeriesResult{Points: make([]SeriesPoint, buckets)}
+	for i := range res.Points {
+		res.Points[i].T = start + int64(i)*bucketSec
+	}
+	latencySum := make([]float64, buckets)
+	consumerAt := make(map[string]int)
+	consumerTotal := make(map[string]int64)
+
+	for rows.Next() {
+		var bucket, count, throttled, client, server, unknown, external int64
+		var id string
+		var latSum float64
+		if err := rows.Scan(&bucket, &id, &count, &throttled, &client, &server, &unknown, &external, &latSum); err != nil {
+			return SeriesResult{}, err
+		}
+		i := (bucket - start) / bucketSec
+		if i < 0 || i >= int64(buckets) {
+			continue
+		}
+		p := &res.Points[i]
+		p.Requests += count
+		p.External += external
+		p.Throttled += throttled
+		p.Client += client
+		p.Server += server
+		p.Unknown += unknown
+		p.Errors += throttled + client + server + unknown
+		latencySum[i] += latSum
+
+		ci, ok := consumerAt[id]
+		if !ok {
+			ci = len(res.Consumers)
+			consumerAt[id] = ci
+			res.Consumers = append(res.Consumers, ConsumerSeries{
+				ApplianceID: id,
+				Requests:    make([]int64, buckets),
+			})
+		}
+		res.Consumers[ci].Requests[i] += count
+		consumerTotal[id] += count
+	}
+	if err := rows.Err(); err != nil {
+		return SeriesResult{}, err
+	}
+
+	for i := range res.Points {
+		if res.Points[i].Requests > 0 {
+			res.Points[i].LatencyMs = latencySum[i] / float64(res.Points[i].Requests)
+		}
+	}
+
+	sort.SliceStable(res.Consumers, func(i, j int) bool {
+		return consumerTotal[res.Consumers[i].ApplianceID] > consumerTotal[res.Consumers[j].ApplianceID]
+	})
+
+	// Fold the least active appliances into one series so the stacked chart has
+	// a bounded number of bands.
+	if len(res.Consumers) > maxConsumerSeries {
+		other := ConsumerSeries{ApplianceID: "other", Requests: make([]int64, buckets)}
+		for _, c := range res.Consumers[maxConsumerSeries-1:] {
+			for i, v := range c.Requests {
+				other.Requests[i] += v
+			}
+		}
+		res.Consumers = append(res.Consumers[:maxConsumerSeries-1], other)
+	}
+
+	return res, nil
+}
+
+// LatencyPercentiles summarises the latency distribution in one bucket.
+type LatencyPercentiles struct {
+	P50Ms float64
+	P95Ms float64
+	MaxMs float64
+}
+
+// QueryLatencyPercentiles computes p50, p95 and max latency per bucket. The
+// series average hides a single slow request, which is exactly what backs up the
+// queue, so the chart plots the distribution instead of only the mean.
+func (d *DB) QueryLatencyPercentiles(start int64, buckets int, bucketSec int64, appliance string) ([]LatencyPercentiles, error) {
+	if buckets <= 0 || bucketSec <= 0 {
+		return nil, nil
+	}
+
+	query := `
+		WITH rows AS (
+			SELECT CAST(strftime('%s', api_recv_at) AS INTEGER) / ? * ? AS bucket,
+			       estimated_latency_ms AS lat
+			FROM api_logs
+			WHERE api_recv_at >= ? AND estimated_latency_ms IS NOT NULL`
+	args := []interface{}{bucketSec, bucketSec, time.Unix(start, 0).UTC()}
+	if appliance != "" {
+		query += " AND appliance_id = ?"
+		args = append(args, appliance)
+	}
+	query += `
+		),
+		ranked AS (
+			SELECT bucket, lat,
+			       ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY lat) AS rn,
+			       COUNT(*) OVER (PARTITION BY bucket) AS cnt
+			FROM rows
+		)
+		SELECT bucket,
+		       MAX(CASE WHEN rn <= (cnt + 1) / 2 THEN lat END),
+		       MAX(CASE WHEN rn <= (cnt * 95 + 99) / 100 THEN lat END),
+		       MAX(lat)
+		FROM ranked
+		GROUP BY bucket
+		ORDER BY bucket`
+
+	rows, err := d.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]LatencyPercentiles, buckets)
+	for rows.Next() {
+		var bucket int64
+		var p LatencyPercentiles
+		if err := rows.Scan(&bucket, &p.P50Ms, &p.P95Ms, &p.MaxMs); err != nil {
+			return nil, err
+		}
+		i := (bucket - start) / bucketSec
+		if i >= 0 && i < int64(buckets) {
+			out[i] = p
+		}
+	}
+	return out, rows.Err()
+}
+
+// ApplianceStat aggregates one appliance's activity over a period.
+type ApplianceStat struct {
+	ApplianceID string  `json:"id"`
+	Requests    int64   `json:"requests"`
+	Errors      int64   `json:"errors"`
+	LatencyMs   float64 `json:"latencyMs"`
+	P1          int64   `json:"p1"`
+	P2          int64   `json:"p2"`
+	P3          int64   `json:"p3"`
+}
+
+// QueryApplianceStats groups activity by appliance and priority class since the
+// given time. Results are sorted by request count, highest first.
+func (d *DB) QueryApplianceStats(since time.Time, appliance string) ([]ApplianceStat, error) {
+	query := `
+		SELECT appliance_id, priority_class, COUNT(*),
+		       COALESCE(SUM(CASE WHEN status_code IS NULL OR status_code < 200 OR status_code >= 300 THEN 1 ELSE 0 END),0),
+		       COALESCE(AVG(estimated_latency_ms),0)
+		FROM api_logs
+		WHERE api_recv_at >= ?`
+	args := []interface{}{since.UTC()}
+	if appliance != "" {
+		query += " AND appliance_id = ?"
+		args = append(args, appliance)
+	}
+	query += " GROUP BY appliance_id, priority_class"
+
+	rows, err := d.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byID := make(map[string]*ApplianceStat)
+	latencySum := make(map[string]float64)
+	for rows.Next() {
+		var id, class string
+		var count, errs int64
+		var latency float64
+		if err := rows.Scan(&id, &class, &count, &errs, &latency); err != nil {
+			return nil, err
+		}
+		a := byID[id]
+		if a == nil {
+			a = &ApplianceStat{ApplianceID: id}
+			byID[id] = a
+		}
+		a.Requests += count
+		a.Errors += errs
+		latencySum[id] += latency * float64(count)
+		switch class {
+		case "P1_HIGH":
+			a.P1 += count
+		case "P2_MEDIUM":
+			a.P2 += count
+		default:
+			a.P3 += count
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]ApplianceStat, 0, len(byID))
+	for id, a := range byID {
+		if a.Requests > 0 {
+			a.LatencyMs = latencySum[id] / float64(a.Requests)
+		}
+		out = append(out, *a)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Requests == out[j].Requests {
+			return out[i].ApplianceID < out[j].ApplianceID
+		}
+		return out[i].Requests > out[j].Requests
+	})
+	return out, nil
+}
+
+// StatusBreakdown counts responses by outcome class.
+type StatusBreakdown struct {
+	OK        int64 `json:"ok"`
+	Throttled int64 `json:"throttled"`
+	Client    int64 `json:"client"`
+	Server    int64 `json:"server"`
+	Unknown   int64 `json:"unknown"`
+}
+
+// QueryStatusBreakdown counts response classes since the given time.
+func (d *DB) QueryStatusBreakdown(since time.Time, appliance string) (StatusBreakdown, error) {
+	var s StatusBreakdown
+	var total int64
+
+	query := `
+		SELECT COUNT(*),
+		       COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 500 AND status_code <> 429 THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END),0)
+		FROM api_logs WHERE api_recv_at >= ?`
+	args := []interface{}{since.UTC()}
+	if appliance != "" {
+		query += " AND appliance_id = ?"
+		args = append(args, appliance)
+	}
+
+	if err := d.db.QueryRow(query, args...).Scan(&total, &s.OK, &s.Throttled, &s.Client, &s.Server); err != nil {
+		return s, err
+	}
+	s.Unknown = total - s.OK - s.Throttled - s.Client - s.Server
+	if s.Unknown < 0 {
+		s.Unknown = 0
+	}
+	return s, nil
 }

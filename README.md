@@ -140,6 +140,9 @@ acquire call, so an appliance with 9 requests waiting signals 10 units, not 1.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CAS_PORT` | `8080` | HTTP listen port |
+| `CAS_TLS_PORT` | unset | Optional **additional** HTTPS listen port; the HTTP port keeps serving existing clients |
+| `CAS_CERT_FILE` | unset | TLS certificate path; with `CAS_KEY_FILE` enables HTTPS |
+| `CAS_KEY_FILE` | unset | TLS private key path; with `CAS_CERT_FILE` enables HTTPS |
 | `CAS_DB_PATH` | `/data/cas.db` | SQLite database path |
 | `CAS_AGING_WEIGHT` | `1.0` | Starvation prevention: rate at which low-priority tickets age into higher priority |
 | `CAS_MAX_QUEUE` | `100` | Max long-poll connections before returning 503 |
@@ -149,6 +152,18 @@ acquire call, so an appliance with 9 requests waiting signals 10 units, not 1.
 | `CAS_SUSTAINED_WINDOW_SEC` | `900` | Initial sustained window length; superseded by the `Retry-After` NS reports |
 | `CAS_SUSTAINED_MIN_LIMIT` | `25` | Floor the sustained allowance is cut down to by penalties |
 | `CAS_SUSTAINED_MAX_LIMIT` | `1200` | Ceiling the sustained allowance climbs back to |
+
+Setting `CAS_TLS_PORT` together with `CAS_CERT_FILE` / `CAS_KEY_FILE` starts an
+**additional** HTTPS-only listener on that port while `CAS_PORT` keeps serving
+plain HTTP. That lets an HTTPS-served client (e.g. Hare behind Tailscale Serve)
+reach CAS without changing anything for existing HTTP consumers. Without
+`CAS_TLS_PORT`, the legacy behavior is unchanged: a cert/key pair makes
+`CAS_PORT` itself serve HTTPS instead of HTTP.
+
+For a Tailnet-only certificate, run `tailscale cert <host>.<tailnet>.ts.net` on
+the host, mount the resulting `.crt` and `.key` into the container, and use
+`https://<host>.<tailnet>.ts.net:<CAS_TLS_PORT>` as the CAS URL. The certificate
+is valid for that hostname, not for the bare Tailscale IP address.
 
 ---
 
@@ -210,7 +225,7 @@ walked straight back into another 429.
 - **Hard lockdown on 429** — blocks all dispatch for the reported penalty duration; resumes at full allowance afterwards
 - **Stale ticket reaper** — expired tickets (>10 s) reclaimed so crashed appliances never leak in-flight slots
 - **Legacy interference measurement** — quantifies quota consumed by uncoordinated scripts between dispatch and response
-- **Live dashboard** — auto-refreshing dark UI at `/dashboard`
+- **Live dashboard** — responsive, auto-refreshing dark UI at `/dashboard` with live quota rings, a request-volume chart (1h–30d) that switches between total and stacked-by-consumer views with external quota consumption, a p50/p95/max latency plot below it, response-health and per-appliance breakdowns, and drill-down tables
 - **Graceful shutdown** — `SIGTERM` drains the queue and closes SQLite cleanly
 
 ---

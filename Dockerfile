@@ -41,7 +41,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /cas /usr/local/bin/cas
 COPY healthcheck.sh /usr/local/bin/cas-healthcheck
-RUN chmod +x /usr/local/bin/cas-healthcheck
+# Normalize line endings: a CRLF shebang makes the healthcheck fail to exec.
+RUN tr -d '\r' < /usr/local/bin/cas-healthcheck > /usr/local/bin/cas-healthcheck.tmp \
+    && mv /usr/local/bin/cas-healthcheck.tmp /usr/local/bin/cas-healthcheck \
+    && chmod +x /usr/local/bin/cas-healthcheck
 
 # Data directory — mount a host path here to persist the SQLite database
 VOLUME ["/data"]

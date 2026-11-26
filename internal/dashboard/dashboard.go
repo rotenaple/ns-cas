@@ -2,12 +2,15 @@
 package dashboard
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/rotenaple/ns-cas/internal/db"
@@ -17,13 +20,19 @@ import (
 
 // RegisterRoutes wires dashboard routes.
 func RegisterRoutes(mux *http.ServeMux, database *db.DB, eng *handlers.Engine, st *state.State) {
-	h := &dashHandler{db: database, eng: eng, state: st}
+	h := &dashHandler{
+		db:    database,
+		eng:   eng,
+		state: st,
+		cache: make(map[string]cachedAnalytics),
+	}
 	mux.HandleFunc("/dashboard", h.serveDashboard)
 	mux.HandleFunc("/dashboard/", h.serveDashboard)
 	mux.HandleFunc("/api/logs", h.apiLogs)
 	mux.HandleFunc("/api/windows", h.apiWindows)
 	mux.HandleFunc("/api/anomalies", h.apiAnomalies)
 	mux.HandleFunc("/api/stats", h.apiStats)
+	mux.HandleFunc("/api/analytics", h.apiAnalytics)
 	mux.HandleFunc("/api/events", h.serveEvents)
 }
 
@@ -31,28 +40,45 @@ type dashHandler struct {
 	db    *db.DB
 	eng   *handlers.Engine
 	state *state.State
+
+	cacheMu sync.Mutex
+	cache   map[string]cachedAnalytics
 }
 
 // liveStateJSON is the live state shared by HTML template and SSE events.
 type liveStateJSON struct {
-	LocalRemaining  int    `json:"remaining"`
-	InFlight        int    `json:"inFlight"`
-	Available       int    `json:"available"`
-	QueueDepth      int    `json:"queueDepth"`
-	LockdownActive  bool   `json:"lockdownActive"`
-	LockdownDisplay string `json:"lockdownDisplay"`
-	WindowDisplay   string `json:"windowDisplay"`
-	WindowAccuracy  string `json:"windowAccuracy"`
-	WindowEndUnix   int64  `json:"windowEndUnix"`
-	P1Remaining     int    `json:"p1Remaining"`
-	P2Remaining     int    `json:"p2Remaining"`
-	P3Remaining     int    `json:"p3Remaining"`
-	SharedRemaining int    `json:"sharedRemaining"`
+	LocalRemaining     int    `json:"remaining"`
+	InFlight           int    `json:"inFlight"`
+	Available          int    `json:"available"`
+	QueueDepth         int    `json:"queueDepth"`
+	LockdownActive     bool   `json:"lockdownActive"`
+	LockdownDisplay    string `json:"lockdownDisplay"`
+	WindowDisplay      string `json:"windowDisplay"`
+	WindowAccuracy     string `json:"windowAccuracy"`
+	WindowEndUnix      int64  `json:"windowEndUnix"`
+	WindowStartUnix    int64  `json:"windowStartUnix"`
+	WindowSec          int    `json:"windowSec"`
+	BucketLimit        int    `json:"bucketLimit"`
+	P1Remaining        int    `json:"p1Remaining"`
+	P2Remaining        int    `json:"p2Remaining"`
+	P3Remaining        int    `json:"p3Remaining"`
+	P1Allocated        int    `json:"p1Allocated"`
+	P2Allocated        int    `json:"p2Allocated"`
+	P3Allocated        int    `json:"p3Allocated"`
+	SharedRemaining    int    `json:"sharedRemaining"`
+	SharedAllocated    int    `json:"sharedAllocated"`
+	SustainedUsed      int    `json:"sustainedUsed"`
+	SustainedLimit     int    `json:"sustainedLimit"`
+	SustainedBaseline  int    `json:"sustainedBaseline"`
+	SustainedRemaining int    `json:"sustainedRemaining"`
+	SustainedWindowSec int    `json:"sustainedWindowSec"`
+	Penalties          int    `json:"penalties"`
 }
 
 func (h *dashHandler) buildLiveState() liveStateJSON {
 	h.state.Lock()
 	defer h.state.Unlock()
+
 	avail := h.state.LocalRemaining - h.state.InFlight
 	if avail < 0 {
 		avail = 0
@@ -61,10 +87,12 @@ func (h *dashHandler) buildLiveState() liveStateJSON {
 	windowDisplay := ""
 	windowAccuracy := ""
 	windowEndUnix := int64(0)
+	windowStartUnix := int64(0)
 	if !h.state.Calibrated {
 		windowDisplay = "—"
 	} else if h.state.WindowActive {
 		windowEndUnix = h.state.WindowEndTime.UnixMilli()
+		windowStartUnix = h.state.WindowStartTime.UnixMilli()
 		remaining := time.Until(h.state.WindowEndTime)
 		if remaining < 0 {
 			remaining = 0
@@ -80,27 +108,48 @@ func (h *dashHandler) buildLiveState() liveStateJSON {
 
 	lockdownDisplay := "None"
 	if h.state.LockdownActive {
-		lockdownDisplay = "429 — until " + h.state.LockdownUntil.UTC().Format("15:04:05 UTC")
+		lockdownDisplay = "429 — until " + h.state.LockdownUntil.Local().Format("15:04:05 MST")
+	}
+
+	sustainedRemaining := h.state.SustainedLimit - h.state.SustainedUsed
+	if sustainedRemaining < 0 {
+		sustainedRemaining = 0
 	}
 
 	return liveStateJSON{
-		LocalRemaining:  h.state.LocalRemaining,
-		InFlight:        h.state.InFlight,
-		Available:       avail,
-		QueueDepth:      h.eng.Queue.Len(),
-		LockdownActive:  h.state.LockdownActive,
-		LockdownDisplay: lockdownDisplay,
-		WindowDisplay:   windowDisplay,
-		WindowAccuracy:  windowAccuracy,
-		WindowEndUnix:   windowEndUnix,
-		P1Remaining:     h.state.ClassRemaining[state.PriorityHigh],
-		P2Remaining:     h.state.ClassRemaining[state.PriorityMedium],
-		P3Remaining:     h.state.ClassRemaining[state.PriorityLow],
-		SharedRemaining: h.state.SharedRemaining,
+		LocalRemaining:     h.state.LocalRemaining,
+		InFlight:           h.state.InFlight,
+		Available:          avail,
+		QueueDepth:         h.eng.Queue.Len(),
+		LockdownActive:     h.state.LockdownActive,
+		LockdownDisplay:    lockdownDisplay,
+		WindowDisplay:      windowDisplay,
+		WindowAccuracy:     windowAccuracy,
+		WindowEndUnix:      windowEndUnix,
+		WindowStartUnix:    windowStartUnix,
+		WindowSec:          h.state.PolicyWindow(),
+		BucketLimit:        h.state.BucketLimit,
+		P1Remaining:        h.state.ClassRemaining[state.PriorityHigh],
+		P2Remaining:        h.state.ClassRemaining[state.PriorityMedium],
+		P3Remaining:        h.state.ClassRemaining[state.PriorityLow],
+		P1Allocated:        h.state.ClassAllocated[state.PriorityHigh],
+		P2Allocated:        h.state.ClassAllocated[state.PriorityMedium],
+		P3Allocated:        h.state.ClassAllocated[state.PriorityLow],
+		SharedRemaining:    h.state.SharedRemaining,
+		SharedAllocated:    h.state.SharedAllocated,
+		SustainedUsed:      h.state.SustainedUsed,
+		SustainedLimit:     h.state.SustainedLimit,
+		SustainedBaseline:  h.state.Config().SustainedLimit,
+		SustainedRemaining: sustainedRemaining,
+		SustainedWindowSec: h.state.SustainedWindowSec,
+		Penalties:          h.state.Penalties,
 	}
 }
 
 // ---- HTML dashboard ----
+
+//go:embed template.html
+var dashboardHTML string
 
 var dashTmpl = template.Must(template.New("dash").Funcs(template.FuncMap{
 	"derefInt": func(p *int) int {
@@ -115,17 +164,61 @@ var dashTmpl = template.Must(template.New("dash").Funcs(template.FuncMap{
 		}
 		return *p
 	},
-	"derefStr": func(p *string) string {
-		if p == nil {
-			return ""
+	// pct turns a remaining/allocated pair into a meter width.
+	"pct": func(v, max int) float64 {
+		if max <= 0 {
+			return 0
 		}
-		return *p
+		p := float64(v) / float64(max) * 100
+		if p < 0 {
+			return 0
+		}
+		if p > 100 {
+			return 100
+		}
+		return p
 	},
-	"shortTime": func(s string) template.HTML {
-		if len(s) >= 19 {
-			return template.HTML(s[:10] + `<wbr>` + s[10:])
+	// latPct sizes the inline latency bar in the request table.
+	"latPct": func(p *float64) float64 {
+		if p == nil {
+			return 0
 		}
-		return template.HTML(s)
+		v := *p / 1000 * 100
+		if v < 0 {
+			return 0
+		}
+		if v > 100 {
+			return 100
+		}
+		return v
+	},
+	"commas": func(n int64) string {
+		s := strconv.FormatInt(n, 10)
+		neg := strings.HasPrefix(s, "-")
+		if neg {
+			s = s[1:]
+		}
+		for i := len(s) - 3; i > 0; i -= 3 {
+			s = s[:i] + "," + s[i:]
+		}
+		if neg {
+			return "-" + s
+		}
+		return s
+	},
+	"humanize": func(s string) string {
+		return strings.ReplaceAll(s, "_", " ")
+	},
+	// clock renders a stored RFC3339 timestamp in the server's local zone.
+	"clock": func(s string) string {
+		if s == "" {
+			return "—"
+		}
+		t, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return s
+		}
+		return t.Local().Format("02 Jan 15:04:05")
 	},
 }).Parse(dashboardHTML))
 
@@ -149,24 +242,34 @@ func (h *dashHandler) serveDashboard(w http.ResponseWriter, r *http.Request) {
 		Stats          db.PeriodStats
 		ThroughputExcl float64 // requests /30s excluding external consumption
 		ThroughputIncl float64 // (requests+legacy) /30s including external consumption
+		ThroughputPct  float64 // bar width relative to the busiest period
 	}
 	periods := []period{
-		{"1m", 60, p1m, 0, 0},
-		{"1h", 3600, p1h, 0, 0},
-		{"1d", 86400, p1d, 0, 0},
-		{"30d", 2592000, p30d, 0, 0},
+		{"1m", 60, p1m, 0, 0, 0},
+		{"1h", 3600, p1h, 0, 0, 0},
+		{"1d", 86400, p1d, 0, 0, 0},
+		{"30d", 2592000, p30d, 0, 0, 0},
 	}
+	maxThroughput := 0.0
 	for i := range periods {
 		windows := periods[i].Secs / 30
 		if windows > 0 {
 			periods[i].ThroughputExcl = float64(periods[i].Stats.TotalRequests) / windows
 			periods[i].ThroughputIncl = float64(periods[i].Stats.TotalRequests+periods[i].Stats.TotalLegacyUsage) / windows
 		}
+		if periods[i].ThroughputExcl > maxThroughput {
+			maxThroughput = periods[i].ThroughputExcl
+		}
+	}
+	if maxThroughput > 0 {
+		for i := range periods {
+			periods[i].ThroughputPct = periods[i].ThroughputExcl / maxThroughput * 100
+		}
 	}
 
 	data := struct {
 		GeneratedAt     string
-		Live            interface{}
+		Live            liveStateJSON
 		Periods         []period
 		Logs            []db.RecentLog
 		Windows         []db.WindowRow
@@ -174,7 +277,7 @@ func (h *dashHandler) serveDashboard(w http.ResponseWriter, r *http.Request) {
 		Appliances      []string
 		ApplianceFilter string
 	}{
-		GeneratedAt:     time.Now().UTC().Format("2006-01-02 15:04:05 UTC"),
+		GeneratedAt:     time.Now().Format("02 Jan 2006 15:04:05 MST"),
 		Live:            liveState,
 		Periods:         periods,
 		Logs:            logs,
@@ -188,6 +291,150 @@ func (h *dashHandler) serveDashboard(w http.ResponseWriter, r *http.Request) {
 	if err := dashTmpl.Execute(w, data); err != nil {
 		log.Printf("[dashboard] template error: %v", err)
 	}
+}
+
+// ---- Graphical analytics API ----
+
+type analyticsRange struct {
+	Buckets   int
+	BucketSec int64
+	Label     string
+}
+
+var analyticsRanges = map[string]analyticsRange{
+	"1h":  {60, 60, "Last hour"},
+	"6h":  {72, 300, "Last 6 hours"},
+	"24h": {96, 900, "Last 24 hours"},
+	"7d":  {84, 7200, "Last 7 days"},
+	"30d": {120, 21600, "Last 30 days"},
+}
+
+type analyticsResponse struct {
+	Range         string              `json:"range"`
+	Label         string              `json:"label"`
+	BucketSeconds int64               `json:"bucketSeconds"`
+	Start         int64               `json:"start"`
+	End           int64               `json:"end"`
+	Points        []db.SeriesPoint    `json:"points"`
+	Consumers     []db.ConsumerSeries `json:"consumers"`
+	Appliances    []db.ApplianceStat  `json:"appliances"`
+	Statuses      db.StatusBreakdown  `json:"statuses"`
+	TotalRequests int64               `json:"totalRequests"`
+	TotalExternal int64               `json:"totalExternal"`
+	TotalErrors   int64               `json:"totalErrors"`
+	AvgLatencyMs  float64             `json:"avgLatencyMs"`
+	PeakRequests  int64               `json:"peakRequests"`
+}
+
+type cachedAnalytics struct {
+	at   time.Time
+	data analyticsResponse
+}
+
+const analyticsCacheTTL = 10 * time.Second
+
+func (h *dashHandler) apiAnalytics(w http.ResponseWriter, r *http.Request) {
+	rngKey := r.URL.Query().Get("range")
+	rng, ok := analyticsRanges[rngKey]
+	if !ok {
+		rngKey = "1h"
+		rng = analyticsRanges[rngKey]
+	}
+	appliance := r.URL.Query().Get("appliance")
+	cacheKey := rngKey + "|" + appliance
+
+	// Long ranges are expensive to scan (the percentile pass sorts each bucket),
+	// so let them age longer; a 30-day trend does not need second-level freshness.
+	ttl := analyticsCacheTTL
+	switch rngKey {
+	case "24h":
+		ttl = time.Minute
+	case "7d":
+		ttl = 2 * time.Minute
+	case "30d":
+		ttl = 5 * time.Minute
+	}
+
+	h.cacheMu.Lock()
+	if c, hit := h.cache[cacheKey]; hit && time.Since(c.at) < ttl {
+		h.cacheMu.Unlock()
+		writeJSON(w, c.data)
+		return
+	}
+	h.cacheMu.Unlock()
+
+	series, err := h.db.QuerySeries(rng.Buckets, rng.BucketSec, appliance)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	points := series.Points
+	if len(points) == 0 {
+		writeJSON(w, analyticsResponse{Range: rngKey, Label: rng.Label, BucketSeconds: rng.BucketSec})
+		return
+	}
+	since := time.Unix(points[0].T, 0).UTC()
+	apps, err := h.db.QueryApplianceStats(since, appliance)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	statuses, err := h.db.QueryStatusBreakdown(since, appliance)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	percentiles, err := h.db.QueryLatencyPercentiles(points[0].T, len(points), rng.BucketSec, appliance)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	for i := range points {
+		if i < len(percentiles) {
+			points[i].P50Ms = percentiles[i].P50Ms
+			points[i].P95Ms = percentiles[i].P95Ms
+			points[i].MaxMs = percentiles[i].MaxMs
+		}
+	}
+
+	resp := analyticsResponse{
+		Range:         rngKey,
+		Label:         rng.Label,
+		BucketSeconds: rng.BucketSec,
+		Start:         points[0].T,
+		End:           points[len(points)-1].T + rng.BucketSec,
+		Points:        points,
+		Consumers:     series.Consumers,
+		Appliances:    apps,
+		Statuses:      statuses,
+	}
+	var latencyWeighted float64
+	var latencyRequests int64
+	for _, p := range points {
+		resp.TotalRequests += p.Requests
+		resp.TotalExternal += p.External
+		resp.TotalErrors += p.Errors
+		// A bucket with no measured latency (0) must not drag the average down.
+		if p.LatencyMs > 0 {
+			latencyWeighted += p.LatencyMs * float64(p.Requests)
+			latencyRequests += p.Requests
+		}
+		if p.Requests > resp.PeakRequests {
+			resp.PeakRequests = p.Requests
+		}
+	}
+	if latencyRequests > 0 {
+		resp.AvgLatencyMs = latencyWeighted / float64(latencyRequests)
+	}
+
+	h.cacheMu.Lock()
+	if len(h.cache) > 64 {
+		h.cache = make(map[string]cachedAnalytics)
+	}
+	h.cache[cacheKey] = cachedAnalytics{at: time.Now(), data: resp}
+	h.cacheMu.Unlock()
+
+	writeJSON(w, resp)
 }
 
 // ---- JSON API ----
@@ -281,285 +528,3 @@ func queryIntDefault(r *http.Request, key string, def int) int {
 	}
 	return def
 }
-
-// ---- Embedded HTML template ----
-
-const dashboardHTML = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CAS Dashboard (live)</title>
-<style>
-  :root{--bg:#0f1117;--surface:#1a1d27;--border:#2d3148;--accent:#6c8cff;--green:#4caf6e;--red:#e05c5c;--yellow:#e0b84c;--text:#d4d8f0;--muted:#7880a0}
-  *{box-sizing:border-box;margin:0;padding:0}
-  body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.5}
-  header{background:var(--surface);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;align-items:center;gap:16px}
-  header h1{font-size:1.1rem;font-weight:600;color:var(--accent)}
-  .ts{font-size:.75rem;color:var(--muted);margin-left:auto}
-  main{padding:20px 24px;display:grid;gap:20px}
-  .card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px}
-  .card h2{font-size:.8rem;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:12px}
-  .grid-4{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
-  .metric{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:12px}
-  .metric .val{font-size:1.8rem;font-weight:700;color:var(--accent)}
-  .metric .lbl{font-size:.72rem;color:var(--muted);margin-top:2px}
-  .badge{display:inline-block;padding:2px 8px;border-radius:12px;font-size:.72rem;font-weight:600}
-  .ok{background:#1a3a26;color:var(--green)}.warn{background:#3a2e12;color:var(--yellow)}.err{background:#3a1212;color:var(--red)}
-  table{width:100%;border-collapse:collapse;font-size:.78rem}
-  th{text-align:left;padding:6px 8px;color:var(--muted);border-bottom:1px solid var(--border);white-space:nowrap}
-  td{padding:5px 8px;border-bottom:1px solid #1e2135;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
-  tr:hover td{background:#20243a}
-  .stat-label{color:var(--muted);white-space:nowrap;padding:4px 12px 4px 4px;border-bottom:1px solid #1e2135;font-size:.78rem}
-  .stat-val{padding:4px 12px;border-bottom:1px solid #1e2135;font-size:.82rem;text-align:center}
-  .tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:.68rem;font-weight:600}
-  .filter-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
-  .filter-input,.filter-select{background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);padding:4px 8px;font-size:.78rem;width:180px;outline:none}
-  .filter-input:focus,.filter-select:focus{border-color:var(--accent)}
-  .p1{background:#1a2a50;color:#6ab0ff}.p2{background:#1a3520;color:#6adf8a}.p3{background:#2a2a1a;color:#dfcf6a}
-  .det-primary{background:#1a3040;color:#6acfff}.det-fallback{background:#2a1a40;color:#bf8fff}
-  .status-ok{color:var(--green)}.status-err{color:var(--red)}.status-warn{color:var(--yellow)}
-  .live-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px}
-  .live-item{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px}
-  .live-item .v{font-size:1.4rem;font-weight:700}
-  .live-item .k{font-size:.7rem;color:var(--muted);margin-top:2px}
-  .acc-high{background:#1a3a40;color:#4adfcf;font-size:.65rem}
-  .acc-low{background:#3a2e1a;color:#dfcf6a;font-size:.65rem}
-  a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-@media(max-width:768px){main{padding:12px;gap:12px}.card{padding:12px}.card h2{margin-bottom:8px}
-header{padding:10px 12px;gap:10px;flex-wrap:wrap}header h1{font-size:1rem}.ts{font-size:.7rem}
-.live-grid{grid-template-columns:repeat(3,1fr)}.live-item{padding:8px}.live-item .v{font-size:1.2rem}
-.grid-4{grid-template-columns:repeat(2,1fr)}.metric{padding:8px}.metric .val{font-size:1.4rem}
-.filter-input{width:140px;font-size:.72rem}}
-@media(max-width:480px){body{font-size:13px}main{padding:8px;gap:8px}.card{padding:8px;border-radius:6px}
-header{padding:8px 10px;gap:6px}header h1{font-size:.9rem}
-.live-grid{grid-template-columns:repeat(2,1fr)}.live-item .v{font-size:1rem}.live-item{padding:6px}
-.grid-4{grid-template-columns:repeat(2,1fr)}.metric .val{font-size:1.2rem}.metric .lbl{font-size:.65rem}.metric{padding:6px}
-th{padding:2px 3px;font-size:.62rem}td{padding:2px 3px;font-size:.62rem;white-space:normal;max-width:85px;overflow:hidden}
-.filter-row{flex-wrap:wrap}.filter-input{width:100%;font-size:.72rem}}
-.filter-row{flex-wrap:wrap}.filter-input{width:100%;font-size:.72rem}}
-</style>
-</head>
-<body>
-<header>
-  <h1>Coordinated Allocation Server</h1>
-  <span class="ts">Generated {{ .GeneratedAt }} &bull; live updates via SSE</span>
-</header>
-<main>
-
-{{/* ----- Live State ----- */}}
-<div class="card">
-  <h2>Live State</h2>
-  {{with .Live}}
-  <div class="live-grid">
-    <div class="live-item" data-field="window">
-      <div class="v {{if eq .WindowDisplay "—"}}status-warn{{else if eq .WindowDisplay "N/A"}}status-warn{{else}}status-ok{{end}}">{{if .WindowEndUnix}}<span data-window-end="{{.WindowEndUnix}}">{{.WindowDisplay}}</span>{{else}}{{.WindowDisplay}}{{end}}</div>
-      <div class="k">Window remaining{{if eq .WindowAccuracy "ns"}} <span class="tag acc-high">⬤ from NS</span>{{end}}</div>
-    </div>
-    <div class="live-item" data-field="available">
-      <div class="v {{if gt .Available 0}}status-ok{{else}}status-err{{end}}">{{.Available}}</div>
-      <div class="k">Available slots</div>
-    </div>
-    <div class="live-item" data-field="remaining">
-      <div class="v">{{.LocalRemaining}}</div>
-      <div class="k">Local Remaining</div>
-    </div>
-    <div class="live-item" data-field="inflight">
-      <div class="v" style="color:var(--yellow)">{{.InFlight}}</div>
-      <div class="k">In-Flight</div>
-    </div>
-    <div class="live-item" data-field="queue">
-      <div class="v">{{.QueueDepth}}</div>
-      <div class="k">Queue Depth</div>
-    </div>
-    <div class="live-item" data-field="lockdown">
-      <div class="v {{if .LockdownActive}}status-err{{else}}status-ok{{end}}">{{.LockdownDisplay}}</div>
-      <div class="k">Lockdown</div>
-    </div>
-  </div>
-  <div class="live-grid" style="grid-template-columns:repeat(auto-fill,minmax(100px,1fr));margin-top:10px;opacity:.85">
-    <div class="live-item" data-field="p1">
-      <div class="v" style="font-size:1.1rem;color:#6ab0ff">{{.P1Remaining}}</div>
-      <div class="k">P1 budget</div>
-    </div>
-    <div class="live-item" data-field="p2">
-      <div class="v" style="font-size:1.1rem;color:#6adf8a">{{.P2Remaining}}</div>
-      <div class="k">P2 budget</div>
-    </div>
-    <div class="live-item" data-field="p3">
-      <div class="v" style="font-size:1.1rem;color:#dfcf6a">{{.P3Remaining}}</div>
-      <div class="k">P3 budget</div>
-    </div>
-    <div class="live-item" data-field="shared">
-      <div class="v" style="font-size:1.1rem;color:var(--muted)">{{.SharedRemaining}}</div>
-      <div class="k">Shared pool</div>
-    </div>
-  </div>
-  {{end}}
-</div>
-
-{{/* ----- Statistics by Period ----- */}}
-<div class="card">
-  <div class="filter-row">
-    <h2 style="margin-bottom:0">Statistics by Period</h2>
-    <select class="filter-select" onchange="var v=this.value;if(v)window.location.search='?appliance='+v;else window.location.search=''" data-appliance-filter>
-      <option value="">All appliances</option>
-      {{range .Appliances}}<option value="{{.}}"{{if eq $.ApplianceFilter .}} selected{{end}}>{{.}}</option>{{end}}
-    </select>
-  </div>
-  <div style="overflow-x:auto">
-  <table>
-    <thead><tr>
-      <th></th>{{range .Periods}}<th>Last {{.Label}}</th>{{end}}
-    </tr></thead>
-    <tbody>
-      <tr><td class="stat-label">Requests</td>{{range .Periods}}<td class="stat-val">{{.Stats.TotalRequests}}</td>{{end}}</tr>
-      <tr><td class="stat-label">429</td>{{range .Periods}}<td class="stat-val">{{.Stats.Total429s}}</td>{{end}}</tr>
-      <tr><td class="stat-label">4xx (non-429)</td>{{range .Periods}}<td class="stat-val">{{.Stats.Total4xx}}</td>{{end}}</tr>
-      <tr><td class="stat-label">5xx</td>{{range .Periods}}<td class="stat-val">{{.Stats.Total5xx}}</td>{{end}}</tr>
-      <tr><td class="stat-label">External API</td>{{range .Periods}}<td class="stat-val">{{.Stats.TotalLegacyUsage}}</td>{{end}}</tr>
-      <tr><td class="stat-label">Avg Latency (ms)</td>{{range .Periods}}<td class="stat-val">{{printf "%.1f" .Stats.AvgLatencyMs}}</td>{{end}}</tr>
-      <tr><td class="stat-label">Throughput /30s</td>{{range .Periods}}<td class="stat-val">{{printf "%.1f" .ThroughputExcl}}</td>{{end}}</tr>
-      <tr><td class="stat-label">+ext api /30s</td>{{range .Periods}}<td class="stat-val">{{printf "%.1f" .ThroughputIncl}}</td>{{end}}</tr>
-    </tbody>
-  </table>
-  </div>
-</div>
-
-{{/* ----- Recent Requests ----- */}}
-<div class="card">
-  <div class="filter-row">
-    <h2 style="margin-bottom:0">Recent Requests (last 50) &mdash; <a href="/api/logs?n=500">JSON API</a></h2>
-    <input type="text" class="filter-input" placeholder="Filter appliance" data-filter="logs">
-  </div>
-  <div style="overflow-x:auto">
-  <table>
-    <thead><tr>
-      <th>Age</th><th>Appliance</th><th>Priority</th><th>Status</th>
-      <th>Remaining</th><th>Latency ms</th><th>External API</th>
-      <th>Acquired At</th><th>Token</th>
-    </tr></thead>
-    <tbody>
-    {{range .Logs}}
-    <tr data-appliance="{{.ApplianceID}}">
-      <td style="color:var(--muted)" data-time="{{.AcquiredAt}}">{{.ID}}</td>
-      <td>{{.ApplianceID}}</td>
-      <td>
-        {{if eq .PriorityClass "P1_HIGH"}}<span class="tag p1">P1</span>
-        {{else if eq .PriorityClass "P2_MEDIUM"}}<span class="tag p2">P2</span>
-        {{else}}<span class="tag p3">P3</span>{{end}}
-      </td>
-      <td>
-        {{if .StatusCode}}
-          {{if eq (derefInt .StatusCode) 200}}<span class="status-ok">200</span>
-          {{else if eq (derefInt .StatusCode) 429}}<span class="status-err">429</span>
-          {{else}}<span class="status-warn">{{derefInt .StatusCode}}</span>{{end}}
-        {{else}}<span class="status-warn">?</span>{{end}}
-      </td>
-      <td>{{if .NSRemaining}}{{derefInt .NSRemaining}}{{else}}-{{end}}</td>
-      <td>{{if .EstimatedLatencyMs}}{{printf "%.0f" (derefFloat .EstimatedLatencyMs)}}{{else}}-{{end}}</td>
-      <td>
-        {{if .ImpliedLegacyUsage}}
-          {{if gt (derefInt .ImpliedLegacyUsage) 0}}<span class="status-warn">{{derefInt .ImpliedLegacyUsage}}</span>
-          {{else}}0{{end}}
-        {{else}}-{{end}}
-      </td>
-      <td style="color:var(--muted)">{{shortTime .AcquiredAt}}</td>
-      <td style="color:var(--muted);font-size:.65rem">{{slice .Token 0 6}}…</td>
-    </tr>
-    {{else}}<tr><td colspan="9" style="color:var(--muted);text-align:center;padding:20px">No requests recorded yet</td></tr>
-    {{end}}
-    </tbody>
-  </table>
-  </div>
-</div>
-
-{{/* ----- Window Log ----- */}}
-<div class="card">
-  <h2>Window Detections (last 20) &mdash; <a href="/api/windows">JSON API</a></h2>
-  <div style="overflow-x:auto">
-  <table>
-    <thead><tr><th>Age</th><th>Detected Via</th><th>Window Start</th><th>Window End</th><th>Trigger Token</th><th>Logged At</th></tr></thead>
-    <tbody>
-    {{range .Windows}}
-    <tr>
-      <td style="color:var(--muted)" data-time="{{.LoggedAt}}">{{.ID}}</td>
-      <td>
-        {{if eq .DetectedVia "49_trigger"}}<span class="tag det-primary">49-trigger</span>
-        {{else if eq .DetectedVia "ns_headers"}}<span class="tag det-primary">ns-headers</span>
-        {{else if eq .DetectedVia "cas_window"}}<span class="tag det-fallback">cas-window</span>
-        {{else}}<span class="tag det-fallback">fallback</span>{{end}}
-      </td>
-      <td>{{shortTime .WindowStart}}</td>
-      <td>{{shortTime .WindowEnd}}</td>
-      <td style="font-size:.65rem;color:var(--muted)">{{if .TriggerToken}}{{slice .TriggerToken 0 6}}…{{else}}-{{end}}</td>
-      <td style="color:var(--muted)">{{shortTime .LoggedAt}}</td>
-    </tr>
-    {{else}}<tr><td colspan="6" style="color:var(--muted);text-align:center;padding:20px">No window detections yet</td></tr>
-    {{end}}
-    </tbody>
-  </table>
-  </div>
-</div>
-
-{{/* ----- Anomalies ----- */}}
-<div class="card">
-  <div class="filter-row">
-    <h2 style="margin-bottom:0">Anomalies (last 20) &mdash; <a href="/api/anomalies">JSON API</a></h2>
-    <input type="text" class="filter-input" placeholder="Filter appliance" data-filter="anomalies">
-  </div>
-  <div style="overflow-x:auto">
-  <table>
-    <thead><tr><th>Age</th><th>Event</th><th>Appliance</th><th>Token</th><th>Detail</th><th>Logged At</th></tr></thead>
-    <tbody>
-    {{range .Anomalies}}
-    <tr data-appliance="{{.ApplianceID}}">
-      <td style="color:var(--muted)" data-time="{{.LoggedAt}}">{{.ID}}</td>
-      <td><span class="badge err">{{.EventType}}</span></td>
-      <td>{{.ApplianceID}}</td>
-      <td style="font-size:.65rem;color:var(--muted)">{{if .Token}}{{slice .Token 0 6}}…{{else}}-{{end}}</td>
-      <td style="overflow:hidden;text-overflow:ellipsis">{{.Detail}}</td>
-      <td style="color:var(--muted)">{{shortTime .LoggedAt}}</td>
-    </tr>
-    {{else}}<tr><td colspan="6" style="color:var(--muted);text-align:center;padding:20px">No anomalies recorded</td></tr>
-    {{end}}
-    </tbody>
-  </table>
-  </div>
-</div>
-
-</main>
-<script>
-(function(){function ago(n){return n<60?n+'s ago':n<3600?Math.floor(n/60)+'m ago':n<86400?Math.floor(n/3600)+'h ago':Math.floor(n/86400)+'d ago'}
-function tick(){var n=Date.now()
-document.querySelectorAll('[data-window-end]').forEach(function(e){var r=parseInt(e.getAttribute('data-window-end'),10);e.textContent=Math.max(0,Math.floor((r-n)/1000))+'s'})
-document.querySelectorAll('[data-time]').forEach(function(e){var s=e.getAttribute('data-time').replace(' ','T'),d=Date.parse(s);if(!isNaN(d))e.textContent=ago(Math.floor((n-d)/1000))})}
-tick();setInterval(tick,1000)
-
-var es=new EventSource('/api/events')
-es.addEventListener('live',function(e){var d=JSON.parse(e.data)
-var wi=document.querySelector('[data-field="window"]');if(wi){var v=wi.querySelector('.v'),k=wi.querySelector('.k')
-if(d.windowEndUnix>0){var s=v.querySelector('[data-window-end]');if(!s){v.innerHTML='';s=document.createElement('span');v.appendChild(s)}
-s.setAttribute('data-window-end',d.windowEndUnix)}else{v.innerHTML=d.windowDisplay}
-v.className='v '+(d.windowDisplay==='—'||d.windowDisplay==='N/A'?'status-warn':'status-ok')
-  k.innerHTML='Window remaining'+(d.windowAccuracy==='ns'?' <span class="tag acc-high">⬤ from NS</span>':'')}
-var f=function(k){return document.querySelector('[data-field="'+k+'"] .v')}
-var av=f('available');if(av){av.textContent=d.available;av.className='v '+(d.available>0?'status-ok':'status-err')}
-var re=f('remaining');if(re)re.textContent=d.remaining
-var inf=f('inflight');if(inf)inf.textContent=d.inFlight
-var qu=f('queue');if(qu)qu.textContent=d.queueDepth
- var lo=document.querySelector('[data-field="lockdown"]');if(lo){var lv=lo.querySelector('.v');lv.textContent=d.lockdownDisplay;lv.className='v '+(d.lockdownActive?'status-err':'status-ok')}
- var p1=document.querySelector('[data-field="p1"] .v');if(p1)p1.textContent=d.p1Remaining
- var p2=document.querySelector('[data-field="p2"] .v');if(p2)p2.textContent=d.p2Remaining
- var p3=document.querySelector('[data-field="p3"] .v');if(p3)p3.textContent=d.p3Remaining
- var sh=document.querySelector('[data-field="shared"] .v');if(sh)sh.textContent=d.sharedRemaining})
-
-function setupFilters(){document.querySelectorAll('.filter-input').forEach(function(inp){inp.removeEventListener('input',inp._filter);function h(){var v=inp.value.toLowerCase(),t=inp.closest('.card').querySelector('table');if(!t)return;t.querySelectorAll('tbody tr[data-appliance]').forEach(function(r){r.style.display=r.getAttribute('data-appliance').toLowerCase().includes(v)?'':'none'})}
-inp._filter=h;inp.addEventListener('input',h)})}
-setupFilters()
-
-function refreshMain(){var q=window.location.search;fetch('/dashboard'+q).then(function(r){return r.text()}).then(function(h){var m=h.match(/<main>([\s\S]*)<\/main>/i);if(m){document.querySelector('main').innerHTML=m[1];tick();setupFilters()}}).catch(function(){})}
-setInterval(refreshMain,30000)})();
-</script>
-</body>
-</html>`

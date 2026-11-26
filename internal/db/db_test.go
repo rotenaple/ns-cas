@@ -49,7 +49,7 @@ func TestQuerySeriesAlignsToNSWindows(t *testing.T) {
 		writeTestLog(t, d, "a1", base.Add(35*time.Second), 25, 200, 100)
 	}
 
-	res, err := d.querySeries(2, 30, "", true, now)
+	res, err := d.querySeries(2, 30, "", true, 50, now)
 	if err != nil {
 		t.Fatalf("querySeries: %v", err)
 	}
@@ -67,6 +67,72 @@ func TestQuerySeriesAlignsToNSWindows(t *testing.T) {
 	}
 	if got := res.Points[1].Requests; got != 50 {
 		t.Errorf("second bucket requests = %d, want 50", got)
+	}
+}
+
+func TestQuerySeriesExternalNeverExceedsQuotaFromJitterOrStaleLegacy(t *testing.T) {
+	d := openTestDB(t)
+	base := time.Unix(1_700_000_000, 0).UTC()
+	now := base.Add(70 * time.Second)
+
+	// Window 1: 50 CAS requests with +-1s ns_reset rounding jitter and bogus
+	// historical implied_legacy_usage values; external must reconcile to 0.
+	for i := 0; i < 50; i++ {
+		rst := 25
+		if i%5 == 0 {
+			rst = 26
+		}
+		d.WriteLog(LogEntry{
+			Token:              "tok",
+			ApplianceID:        "a1",
+			PriorityClass:      "P2_MEDIUM",
+			QueuedAt:           base.Add(5 * time.Second),
+			AcquiredAt:         base.Add(5 * time.Second),
+			APISentAt:          base.Add(5 * time.Second),
+			APIRecvAt:          base.Add(5 * time.Second),
+			NSRemaining:        49 - i,
+			NSReset:            rst,
+			StatusCode:         200,
+			EstimatedLatencyMs: 100,
+			ImpliedLegacyUsage: 3, // stale bogus legacy count
+		})
+	}
+
+	// Window 2: 12 CAS requests, lowest remaining = 28 -> 22 consumed total, 10 external.
+	for i := 0; i < 12; i++ {
+		d.WriteLog(LogEntry{
+			Token:              "tok",
+			ApplianceID:        "a2",
+			PriorityClass:      "P2_MEDIUM",
+			QueuedAt:           base.Add(35 * time.Second),
+			AcquiredAt:         base.Add(35 * time.Second),
+			APISentAt:          base.Add(35 * time.Second),
+			APIRecvAt:          base.Add(35 * time.Second),
+			NSRemaining:        39 - i,
+			NSReset:            25,
+			StatusCode:         200,
+			EstimatedLatencyMs: 100,
+		})
+	}
+
+	res, err := d.querySeries(3, 30, "", true, 50, now)
+	if err != nil {
+		t.Fatalf("querySeries: %v", err)
+	}
+	if res.Points[0].Requests != 50 || res.Points[0].External != 0 {
+		t.Errorf("window 1 = req:%d ext:%d, want req:50 ext:0", res.Points[0].Requests, res.Points[0].External)
+	}
+	if res.Points[1].Requests != 12 || res.Points[1].External != 10 {
+		t.Errorf("window 2 = req:%d ext:%d, want req:12 ext:10", res.Points[1].Requests, res.Points[1].External)
+	}
+
+	// Filtering to a1 must not misattribute a2's requests as external usage.
+	filtered, err := d.querySeries(3, 30, "a1", true, 50, now)
+	if err != nil {
+		t.Fatalf("filtered querySeries: %v", err)
+	}
+	if filtered.Points[1].Requests != 0 || filtered.Points[1].External != 10 {
+		t.Errorf("filtered window 2 = req:%d ext:%d, want req:0 ext:10", filtered.Points[1].Requests, filtered.Points[1].External)
 	}
 }
 

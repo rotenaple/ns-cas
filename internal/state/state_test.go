@@ -400,3 +400,27 @@ func TestNewClampsInconsistentConfig(t *testing.T) {
 		t.Errorf("SustainedMaxLimit = %d, want it raised to at least the minimum", s.Config().SustainedMaxLimit)
 	}
 }
+
+func TestOutOfOrderConcurrentReportDoesNotReopenWindow(t *testing.T) {
+	s := calibrated(t)
+	now := time.Now()
+	s.NoteHeaders(Headers{Limit: 50, Policy: "50;w=30", Remaining: 49, ResetSec: 30}, now)
+	s.ConsumeWindowOpened()
+	firstEnd := s.WindowEndTime
+
+	s.InFlight = 2
+	// Faster second request reports 45 before slower first request reports 46.
+	s.NoteHeaders(Headers{Limit: 50, Policy: "50;w=30", Remaining: 45, ResetSec: 29}, now.Add(time.Second))
+	s.InFlight = 1
+	s.NoteHeaders(Headers{Limit: 50, Policy: "50;w=30", Remaining: 46, ResetSec: 29}, now.Add(1500*time.Millisecond))
+
+	if s.ConsumeWindowOpened() {
+		t.Error("out-of-order concurrent report must not reopen the window")
+	}
+	if !s.WindowEndTime.Equal(firstEnd) {
+		t.Errorf("WindowEndTime moved to %v, want %v", s.WindowEndTime, firstEnd)
+	}
+	if s.LocalRemaining != 45 {
+		t.Errorf("LocalRemaining = %d, want lower 45 preserved", s.LocalRemaining)
+	}
+}

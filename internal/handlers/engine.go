@@ -264,15 +264,22 @@ func (e *Engine) processReportUnderLock(r Report) reportResult {
 		}
 	}
 
-	impliedLegacy := 0
-	if v := ticket.ExpectedRemaining - 1 - r.NSRemaining; v > 0 {
-		impliedLegacy = v
-	}
-	if impliedLegacy > 0 {
-		log.Printf("[report] legacy usage detected: implied=%d appliance=%s", impliedLegacy, r.ApplianceID)
-	}
+	// Ignore late reports from an expiring previous window once another
+	// response has already opened a fresh one, so they neither overwrite the
+	// fresh LocalRemaining nor pollute external-usage accounting.
+	staleWindowReport := e.State.WindowActive && e.State.WindowReports > 0 &&
+		ticket.IssuedAt.Before(e.State.WindowStartTime) &&
+		r.NSReset > 0 && r.NSReset < e.State.PolicyWindow()/2 &&
+		time.Until(e.State.WindowEndTime) > time.Duration(e.State.PolicyWindow()*3/4)*time.Second
 
-	e.observeQuota(r)
+	impliedLegacy := 0
+	if !staleWindowReport {
+		e.observeQuota(r)
+		impliedLegacy = e.State.NoteLegacyUsage(r.NSRemaining)
+		if impliedLegacy > 0 {
+			log.Printf("[report] legacy usage detected: implied=%d appliance=%s", impliedLegacy, r.ApplianceID)
+		}
+	}
 
 	snapTicket := *ticket
 	return reportResult{

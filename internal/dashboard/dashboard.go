@@ -313,10 +313,10 @@ type analyticsRange struct {
 
 var analyticsRanges = map[string]analyticsRange{
 	"1h":  {120, 30, "Last hour"},
-	"6h":  {360, 60, "Last 6 hours"},
-	"24h": {288, 300, "Last 24 hours"},
-	"7d":  {336, 1800, "Last 7 days"},
-	"30d": {360, 7200, "Last 30 days"},
+	"6h":  {72, 300, "Last 6 hours"},
+	"24h": {96, 900, "Last 24 hours"},
+	"7d":  {84, 7200, "Last 7 days"},
+	"30d": {120, 21600, "Last 30 days"},
 }
 
 type analyticsResponse struct {
@@ -377,7 +377,9 @@ func (h *dashHandler) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	h.cacheMu.Unlock()
 
-	series, err := h.db.QuerySeries(rng.Buckets, rng.BucketSec, appliance, true)
+	quotaLimit := h.quotaLimit()
+	alignNS := rng.BucketSec == db.NSWindowSeconds
+	series, err := h.db.QuerySeries(rng.Buckets, rng.BucketSec, appliance, alignNS, quotaLimit)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -389,7 +391,7 @@ func (h *dashHandler) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 			Label:         rng.Label,
 			BucketSeconds: rng.BucketSec,
 			WindowSeconds: db.NSWindowSeconds,
-			QuotaLimit:    h.quotaLimit(),
+			QuotaLimit:    quotaLimit,
 		})
 		return
 	}
@@ -423,7 +425,7 @@ func (h *dashHandler) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 		BucketSeconds: rng.BucketSec,
 		WindowSeconds: db.NSWindowSeconds,
 		Aligned:       series.Aligned,
-		QuotaLimit:    h.quotaLimit(),
+		QuotaLimit:    quotaLimit,
 		Start:         points[0].T,
 		End:           points[len(points)-1].T + rng.BucketSec,
 		Points:        points,

@@ -455,13 +455,14 @@ func bucketExpression(bucketSec, phase int64, aligned bool) (string, []interface
 		return "CAST(strftime('%s', api_recv_at) AS INTEGER) / ? * ?",
 			[]interface{}{bucketSec, bucketSec}
 	}
-	// api_recv_at + ns_reset is the predicted next reset. The -30 then moves
-	// back into the window the response belongs to. Rows without a usable reset
-	// countdown fall back to their receive time on the same shifted grid.
+	// api_recv_at + ns_reset is the predicted next reset. Shifting back by half
+	// an NS window (15s) lands squarely inside the window instead of right on
+	// its leading edge, so +-1s rounding jitter on ns_reset never splits one
+	// NS window across two buckets.
 	expr := fmt.Sprintf(`CASE WHEN ns_reset IS NOT NULL AND ns_reset > 0
 		THEN ((((CAST(strftime('%%s', api_recv_at) AS INTEGER) + ns_reset - %d - ?) / ? * ?) + ?))
 		ELSE (((CAST(strftime('%%s', api_recv_at) AS INTEGER) - ?) / ? * ? + ?))
-	END`, NSWindowSeconds)
+	END`, NSWindowSeconds/2)
 	return expr, []interface{}{phase, bucketSec, bucketSec, phase, phase, bucketSec, bucketSec, phase}
 }
 
@@ -500,17 +501,20 @@ func (d *DB) nsWindowPhase(bucketSec int64, appliance string) (int64, bool) {
 // the result.
 //
 // When alignNS is true, buckets are phase-aligned to the reset countdown
-// reported by NationStates. ratelimit-reset is a countdown, not an allocation
-// length, but api_recv_at + ns_reset does identify the end of the window that
-// request belonged to. That lets the chart group requests by the same 30-second
-// quota period NS actually enforced instead of by an arbitrary clock minute.
-func (d *DB) QuerySeries(buckets int, bucketSec int64, appliance string, alignNS bool) (SeriesResult, error) {
-	return d.querySeries(buckets, bucketSec, appliance, alignNS, time.Now().UTC())
+// reported by NationStates. External consumption is reconciled per actual NS
+// window using the observed ratelimit-remaining minimum and total coordinated
+// requests across all appliances, so concurrent/slow appliances never appear as
+// external usage and total consumption in a window never exceeds quotaLimit.
+func (d *DB) QuerySeries(buckets int, bucketSec int64, appliance string, alignNS bool, quotaLimit int) (SeriesResult, error) {
+	return d.querySeries(buckets, bucketSec, appliance, alignNS, quotaLimit, time.Now().UTC())
 }
 
-func (d *DB) querySeries(buckets int, bucketSec int64, appliance string, alignNS bool, now time.Time) (SeriesResult, error) {
+func (d *DB) querySeries(buckets int, bucketSec int64, appliance string, alignNS bool, quotaLimit int, now time.Time) (SeriesResult, error) {
 	if buckets <= 0 || bucketSec <= 0 {
 		return SeriesResult{}, nil
+	}
+	if quotaLimit <= 0 {
+		quotaLimit = 50
 	}
 
 	var phase int64
@@ -531,7 +535,6 @@ func (d *DB) querySeries(buckets int, bucketSec int64, appliance string, alignNS
 		       COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 500 AND status_code <> 429 THEN 1 ELSE 0 END),0),
 		       COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END),0),
 		       COALESCE(SUM(CASE WHEN status_code IS NULL OR status_code < 200 OR (status_code >= 300 AND status_code < 400) OR status_code >= 600 THEN 1 ELSE 0 END),0),
-		       COALESCE(SUM(implied_legacy_usage),0),
 		       COALESCE(SUM(estimated_latency_ms),0)
 		FROM api_logs
 		WHERE api_recv_at >= ?`
@@ -557,10 +560,10 @@ func (d *DB) querySeries(buckets int, bucketSec int64, appliance string, alignNS
 	consumerTotal := make(map[string]int64)
 
 	for rows.Next() {
-		var bucket, count, throttled, client, server, unknown, external int64
+		var bucket, count, throttled, client, server, unknown int64
 		var id string
 		var latSum float64
-		if err := rows.Scan(&bucket, &id, &count, &throttled, &client, &server, &unknown, &external, &latSum); err != nil {
+		if err := rows.Scan(&bucket, &id, &count, &throttled, &client, &server, &unknown, &latSum); err != nil {
 			return SeriesResult{}, err
 		}
 		i := (bucket - start) / bucketSec
@@ -569,7 +572,6 @@ func (d *DB) querySeries(buckets int, bucketSec int64, appliance string, alignNS
 		}
 		p := &res.Points[i]
 		p.Requests += count
-		p.External += external
 		p.Throttled += throttled
 		p.Client += client
 		p.Server += server
@@ -590,6 +592,10 @@ func (d *DB) querySeries(buckets int, bucketSec int64, appliance string, alignNS
 		consumerTotal[id] += count
 	}
 	if err := rows.Err(); err != nil {
+		return SeriesResult{}, err
+	}
+
+	if err := d.fillExternalSeries(&res, start, bucketSec, phase, aligned, quotaLimit); err != nil {
 		return SeriesResult{}, err
 	}
 
@@ -616,6 +622,59 @@ func (d *DB) querySeries(buckets int, bucketSec int64, appliance string, alignNS
 	}
 
 	return res, nil
+}
+
+// fillExternalSeries clusters all coordinated responses into actual NS reset
+// windows (gaps > 12s between predicted reset times) and computes each window's
+// external usage as max(0, (quotaLimit - minRemaining) - casNon429Count).
+func (d *DB) fillExternalSeries(res *SeriesResult, start, bucketSec, phase int64, aligned bool, quotaLimit int) error {
+	// Start one NS window earlier so a boundary window is not truncated mid-burst.
+	scanFrom := time.Unix(start-NSWindowSeconds, 0).UTC()
+	extQuery := fmt.Sprintf(`
+		WITH ordered AS (
+			SELECT CAST(strftime('%%s', api_recv_at) AS INTEGER) + COALESCE(ns_reset, 0) AS end_s,
+			       ns_remaining,
+			       status_code
+			FROM api_logs
+			WHERE api_recv_at >= ? AND ns_remaining IS NOT NULL
+		),
+		flagged AS (
+			SELECT end_s, ns_remaining, status_code,
+			       CASE WHEN end_s - LAG(end_s, 1, end_s) OVER (ORDER BY end_s) > 12 THEN 1 ELSE 0 END AS is_new
+			FROM ordered
+		),
+		win AS (
+			SELECT end_s, ns_remaining, status_code,
+			       SUM(is_new) OVER (ORDER BY end_s ROWS UNBOUNDED PRECEDING) AS wid
+			FROM flagged
+		)
+		SELECT MIN(end_s) - %d AS w_mid,
+		       MAX(0, (? - MIN(CASE WHEN status_code IS NULL OR status_code <> 429 THEN ns_remaining END))
+		              - SUM(CASE WHEN status_code IS NULL OR status_code <> 429 THEN 1 ELSE 0 END)) AS ext
+		FROM win
+		GROUP BY wid
+		HAVING MIN(CASE WHEN status_code IS NULL OR status_code <> 429 THEN ns_remaining END) IS NOT NULL
+		   AND ext > 0`, NSWindowSeconds/2)
+
+	rows, err := d.db.Query(extQuery, scanFrom, quotaLimit)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	buckets := int64(len(res.Points))
+	for rows.Next() {
+		var wMid, ext int64
+		if err := rows.Scan(&wMid, &ext); err != nil {
+			return err
+		}
+		b := bucketStart(wMid, bucketSec, phase, aligned)
+		i := (b - start) / bucketSec
+		if i >= 0 && i < buckets {
+			res.Points[i].External += ext
+		}
+	}
+	return rows.Err()
 }
 
 // LatencyPercentiles summarises the latency distribution in one bucket.

@@ -356,3 +356,113 @@ func TestReportWindowIsTaggedAsHeaderSourced(t *testing.T) {
 	}
 	t.Error("expected a window row tagged ns_headers")
 }
+
+func TestConcurrentAndSlowAppliancesDoNotReportFakeLegacyUsage(t *testing.T) {
+	eng, _ := testEngine(t)
+	requireDB(t, eng)
+
+	// Slow appliance acquires at full bucket (50), then fast appliance runs
+	// 5 coordinated requests while slow appliance is still in flight.
+	slowTok, _, code := eng.TryAcquire(AcquireRequest{ApplianceID: "hare", PriorityClass: state.PriorityMedium})
+	if code != 0 || slowTok == "" {
+		t.Fatalf("hare acquire failed: token=%q code=%d", slowTok, code)
+	}
+
+	for i := 0; i < 5; i++ {
+		tok, _, code := eng.TryAcquire(AcquireRequest{ApplianceID: "scrapper", PriorityClass: state.PriorityHigh})
+		if code != 0 || tok == "" {
+			t.Fatalf("scrapper acquire %d failed: code=%d", i, code)
+		}
+		now := time.Now()
+		eng.HandleReport(Report{
+			Token:         tok,
+			ApplianceID:   "scrapper",
+			PriorityClass: state.PriorityHigh,
+			APISentAt:     now,
+			APIRecvAt:     now.Add(100 * time.Millisecond),
+			NSRemaining:   49 - i,
+			NSReset:       29,
+			NSRateLimit:   50,
+			NSPolicy:      "50;w=30",
+			StatusCode:    200,
+		})
+	}
+
+	// Slow appliance finishes with remaining=44 (all 6 requests were CAS's).
+	now := time.Now()
+	eng.HandleReport(Report{
+		Token:         slowTok,
+		ApplianceID:   "hare",
+		PriorityClass: state.PriorityMedium,
+		APISentAt:     now,
+		APIRecvAt:     now.Add(800 * time.Millisecond),
+		NSRemaining:   44,
+		NSReset:       28,
+		NSRateLimit:   50,
+		NSPolicy:      "50;w=30",
+		StatusCode:    200,
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, err := eng.DB.QueryRecentLogs(10)
+		if err == nil && len(rows) >= 6 {
+			for _, r := range rows {
+				if r.ImpliedLegacyUsage != nil && *r.ImpliedLegacyUsage != 0 {
+					t.Fatalf("expected 0 implied legacy usage for %s, got %d", r.ApplianceID, *r.ImpliedLegacyUsage)
+				}
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for logs")
+}
+
+func TestRealExternalUsageIsAttributedOnceWithoutDoubleCounting(t *testing.T) {
+	eng, _ := testEngine(t)
+	requireDB(t, eng)
+
+	tok1, _, _ := eng.TryAcquire(AcquireRequest{ApplianceID: "a1", PriorityClass: state.PriorityMedium})
+	tok2, _, _ := eng.TryAcquire(AcquireRequest{ApplianceID: "a2", PriorityClass: state.PriorityMedium})
+
+	// External script spent 7 requests alongside a1 and a2.
+	now := time.Now()
+	eng.HandleReport(Report{
+		Token:         tok1,
+		ApplianceID:   "a1",
+		PriorityClass: state.PriorityMedium,
+		APISentAt:     now,
+		APIRecvAt:     now.Add(100 * time.Millisecond),
+		NSRemaining:   42, // 50 - 42 = 8 total: 1 reported (a1) + 1 inFlight (a2) -> 6 external attributed now
+		NSReset:       29,
+		NSRateLimit:   50,
+		NSPolicy:      "50;w=30",
+		StatusCode:    200,
+	})
+	eng.HandleReport(Report{
+		Token:         tok2,
+		ApplianceID:   "a2",
+		PriorityClass: state.PriorityMedium,
+		APISentAt:     now,
+		APIRecvAt:     now.Add(120 * time.Millisecond),
+		NSRemaining:   41, // 50 - 41 = 9 total: 2 reported + 0 inFlight -> 7 external total -> +1 external attributed now
+		NSReset:       29,
+		NSRateLimit:   50,
+		NSPolicy:      "50;w=30",
+		StatusCode:    200,
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stats, err := eng.DB.QueryStats()
+		if err == nil && stats.TotalRequests >= 2 {
+			if stats.TotalLegacyUsage != 7 {
+				t.Fatalf("TotalLegacyUsage = %d, want 7", stats.TotalLegacyUsage)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for stats")
+}

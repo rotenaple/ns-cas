@@ -142,6 +142,13 @@ type State struct {
 	WindowStartTime time.Time
 	WindowEndTime   time.Time
 
+	// Per-window external usage tracking. Comparing NS's remaining against
+	// WindowReports + InFlight at report time avoids blaming concurrent or slow
+	// CAS appliances for each other's coordinated requests.
+	WindowReports           int
+	WindowMinRemaining      int
+	WindowAccountedExternal int
+
 	// Sustained budget. NationStates also enforces a longer-run limit whose
 	// penalty duration it reports per response, and CAS had no model of it at
 	// all - so it could only react to a 429 by freezing every appliance instead
@@ -212,9 +219,10 @@ func New(cfg Config) *State {
 	return &State{
 		cfg: cfg,
 
-		BucketLimit:     cfg.BucketLimit,
-		LocalRemaining:  1, // Conservative: allow exactly one cold-start request
-		Calibrated:      false,
+		BucketLimit:        cfg.BucketLimit,
+		LocalRemaining:     1, // Conservative: allow exactly one cold-start request
+		WindowMinRemaining: cfg.BucketLimit,
+		Calibrated:         false,
 		ActiveTickets:   make(map[string]*ActiveTicket),
 		DemandSum:       make(map[string]int),
 		ClassAllocated:  make(map[string]int),
@@ -268,8 +276,18 @@ func (s *State) NoteHeaders(h Headers, at time.Time) (openedWindow bool) {
 			// the limit rather than the remaining figure.
 			remaining = s.BucketLimit
 		}
-		opened = !s.WindowActive || wasStale || remaining > s.LocalRemaining
-		s.LocalRemaining = remaining
+		// Concurrent requests in the same window frequently arrive slightly out
+		// of ratelimit-remaining order. Keep the lower figure rather than
+		// re-opening the window when the jump fits inside in-flight concurrency
+		// and the reset countdown has not jumped forward.
+		outOfOrder := s.WindowActive && !wasStale && remaining > s.LocalRemaining &&
+			remaining-s.LocalRemaining <= s.InFlight+1 &&
+			(h.ResetSec <= 0 || at.Add(time.Duration(h.ResetSec)*time.Second).Sub(s.WindowEndTime) <= 5*time.Second)
+
+		if !outOfOrder {
+			opened = !s.WindowActive || wasStale || remaining > s.LocalRemaining
+			s.LocalRemaining = remaining
+		}
 
 		if opened {
 			// Only re-anchor on a genuinely new period. Re-anchoring on every
@@ -280,6 +298,9 @@ func (s *State) NoteHeaders(h Headers, at time.Time) (openedWindow bool) {
 			s.WindowActive = true
 			s.WindowStartTime = at
 			s.WindowEndTime = at.Add(time.Duration(s.PolicyWindow()) * time.Second)
+			s.WindowReports = 0
+			s.WindowMinRemaining = s.BucketLimit
+			s.WindowAccountedExternal = 0
 			s.windowOpened = true
 		}
 	}
@@ -288,6 +309,29 @@ func (s *State) NoteHeaders(h Headers, at time.Time) (openedWindow bool) {
 		s.Calibrated = true
 	}
 	return opened
+}
+
+// NoteLegacyUsage accounts for uncoordinated external API usage observed in the
+// current burst window and returns the incremental usage to attribute to the
+// reporting request. Callers must hold the lock and have already decremented
+// InFlight and folded this response's headers via NoteHeaders.
+func (s *State) NoteLegacyUsage(remaining int) int {
+	s.WindowReports++
+	if remaining >= 0 && remaining < s.WindowMinRemaining {
+		s.WindowMinRemaining = remaining
+	}
+	if s.BucketLimit <= 0 {
+		return 0
+	}
+	totalObserved := s.BucketLimit - s.WindowMinRemaining
+	expectedMaxCAS := s.WindowReports + s.InFlight
+	totalExternal := totalObserved - expectedMaxCAS
+	if totalExternal <= s.WindowAccountedExternal {
+		return 0
+	}
+	delta := totalExternal - s.WindowAccountedExternal
+	s.WindowAccountedExternal = totalExternal
+	return delta
 }
 
 // refreshRemaining discards a reported remaining that has aged past the policy
@@ -306,6 +350,9 @@ func (s *State) refreshRemaining(now time.Time) bool {
 	s.WindowActive = true
 	s.WindowStartTime = now
 	s.WindowEndTime = now.Add(time.Duration(s.PolicyWindow()) * time.Second)
+	s.WindowReports = 0
+	s.WindowMinRemaining = s.BucketLimit
+	s.WindowAccountedExternal = 0
 	s.ResetClassBudgets()
 	s.windowOpened = true
 	return true

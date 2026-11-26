@@ -950,22 +950,23 @@
   }
 
   /* ---------------- traffic chart ---------------- */
-  function renderTrafficLegend(consumers, stacked, errTotals, externalTotal, quotaLimit) {
+  function renderTrafficLegend(consumers, stacked, errTotals, externalTotal, quotaLimit, windowView) {
     var el = document.getElementById('traffic-legend');
     if (!el) return;
     var html = '';
+    var keyCls = windowView ? 'key-bar' : 'key-line';
     if (stacked && consumers.length) {
-      html += '<span class="key"><span class="key-bar total-key"></span> total quota</span>';
+      html += '<span class="key"><span class="' + keyCls + ' total-key"></span> total quota</span>';
       consumers.forEach(function (c) {
         html += '<span class="key"><span class="key-sq" style="background:' + colorFor(c.id) + '"></span>' + esc(c.id) + '</span>';
       });
     } else {
-      html += '<span class="key"><span class="key-bar"></span> requests</span>';
+      html += '<span class="key"><span class="' + keyCls + '"></span> requests</span>';
     }
     if (externalTotal > 0) {
       html += '<span class="key"><span class="key-hatch"></span> external API</span>';
     }
-    if (quotaLimit > 0) {
+    if (windowView && quotaLimit > 0) {
       html += '<span class="key"><span class="key-line quota-key"></span>limit ' + fmtInt(quotaLimit) + '</span>';
     }
     html += '<span class="key"><span class="mk mk-429"></span>429 throttle</span>' +
@@ -987,6 +988,8 @@
     });
     var stacked = chartView === 'stacked' && consumers.length > 0;
     var quotaLimit = d.quotaLimit || 0;
+    var windowView = d.bucketSeconds > 0 && d.bucketSeconds <= (d.windowSeconds || 30);
+    var showQuotaLimit = windowView && quotaLimit > 0;
 
     var total = 0, externalTotal = 0, peak = 0, errs = 0;
     var latW = 0, latReqs = 0;
@@ -1019,12 +1022,12 @@
     var sub = document.getElementById('traffic-sub');
     if (sub) {
       sub.textContent = (d.label || 'Selected range') + ' · ' +
-        (d.aligned ? 'NS-window aligned' : 'clock aligned') + ' · ' +
+        (windowView && d.aligned ? 'NS-window aligned · ' : '') +
         (stacked ? 'stacked by consumer' : 'total requests') + ' + external quota · ' + bucketLabel(d.bucketSeconds);
     }
     var peakSmall = document.querySelector('#traffic-peak + small');
     if (peakSmall) peakSmall.textContent = 'peak quota / ' + bucketLabel(d.bucketSeconds).replace(' buckets', '');
-    renderTrafficLegend(consumers, stacked, errTotals, externalTotal, quotaLimit);
+    renderTrafficLegend(consumers, stacked, errTotals, externalTotal, quotaLimit, windowView);
 
     if (!n) {
       el.innerHTML = '<div class="chart-empty">No traffic data for this range</div>';
@@ -1040,13 +1043,35 @@
     var R = 16, T = narrow ? 18 : 16, B = narrow ? 46 : 30;
     var axisFont = 10.5 * svgScale;
     var iw = W - L - R, ih = H - T - B;
-    var yMax = niceMax(Math.max(peak, quotaLimit) * 1.12);
+    var yMax = niceMax((showQuotaLimit ? Math.max(peak, quotaLimit) : peak) * 1.12);
     function x(i) { return L + iw * (i + 0.5) / Math.max(1, n); }
     function y(v) { return T + ih - (v / yMax) * ih; }
     var barW = Math.max(1, iw / Math.max(1, n) * 0.72);
+    function linePath(values) {
+      var path = '';
+      values.forEach(function (v, i) {
+        path += (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1) + ' ';
+      });
+      return path;
+    }
+    function bandPath(upper, lower) {
+      var path = '';
+      upper.forEach(function (v, i) { path += (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1) + ' '; });
+      for (var i = lower.length - 1; i >= 0; i--) {
+        path += 'L' + x(i).toFixed(1) + ' ' + y(lower[i]).toFixed(1) + ' ';
+      }
+      return path + 'Z';
+    }
 
     var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="--axis-font:' + axisFont.toFixed(1) + 'px" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Request volume">';
-    svg += '<defs><pattern id="extHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">';
+    svg += '<defs>';
+    if (!windowView) {
+      svg += '<linearGradient id="trafficGrad" x1="0" y1="0" x2="0" y2="1">' +
+        '<stop offset="0%" stop-color="#38bdf8" stop-opacity=".34"/>' +
+        '<stop offset="100%" stop-color="#38bdf8" stop-opacity=".02"/>' +
+        '</linearGradient>';
+    }
+    svg += '<pattern id="extHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">';
     svg += '<rect width="6" height="6" fill="#f472b6" fill-opacity=".16"/>';
     svg += '<line x1="0" y1="0" x2="0" y2="6" stroke="#f472b6" stroke-width="1.6" stroke-opacity=".8"/>';
     svg += '</pattern></defs>';
@@ -1082,53 +1107,75 @@
         '" fill="' + fill + '"/>';
     }
 
-    var cumulative = new Array(n).fill(0);
-    if (stacked) {
-      consumers.forEach(function (c) {
-        var color = colorFor(c.id);
+    if (windowView) {
+      var cumulative = new Array(n).fill(0);
+      if (stacked) {
+        consumers.forEach(function (c) {
+          var color = colorFor(c.id);
+          for (var i = 0; i < n; i++) {
+            var v = c.requests[i] || 0;
+            if (v <= 0) continue;
+            var lower = cumulative[i];
+            svg += barRect(i, lower, lower + v, color);
+            cumulative[i] = lower + v;
+          }
+        });
+        // External consumption is not one of our appliances, so give it a
+        // hatched segment above the internal stack. It counts against the same quota.
         for (var i = 0; i < n; i++) {
-          var v = c.requests[i] || 0;
-          if (v <= 0) continue;
-          var lower = cumulative[i];
-          svg += barRect(i, lower, lower + v, color);
-          cumulative[i] = lower + v;
+          var ext = pts[i].external || 0;
+          if (ext > 0) {
+            svg += barRect(i, cumulative[i], cumulative[i] + ext, 'url(#extHatch)', 'external');
+          }
         }
-      });
-      // External consumption is not one of our appliances, so give it a
-      // hatched segment above the internal stack. It counts against the same quota.
-      for (var i = 0; i < n; i++) {
-        var ext = pts[i].external || 0;
-        if (ext > 0) {
-          svg += barRect(i, cumulative[i], cumulative[i] + ext, 'url(#extHatch)', 'external');
-        }
-      }
-    } else {
-      for (var i = 0; i < n; i++) {
-        var req = pts[i].requests || 0;
-        if (req > 0) {
-          svg += barRect(i, 0, req, '#38bdf8');
-          cumulative[i] = req;
-        }
-        var ext = pts[i].external || 0;
-        if (ext > 0) {
-          svg += barRect(i, cumulative[i], cumulative[i] + ext, 'url(#extHatch)', 'external');
+      } else {
+        for (var i = 0; i < n; i++) {
+          var req = pts[i].requests || 0;
+          if (req > 0) {
+            svg += barRect(i, 0, req, '#38bdf8');
+            cumulative[i] = req;
+          }
+          var ext = pts[i].external || 0;
+          if (ext > 0) {
+            svg += barRect(i, cumulative[i], cumulative[i] + ext, 'url(#extHatch)', 'external');
+          }
         }
       }
-    }
 
-    if (quotaLimit > 0) {
-      for (var i = 0; i < n; i++) {
-        if (quota[i] >= quotaLimit && quota[i] > 0) {
-          svg += '<rect class="req-bar-sat" x="' + (x(i) - barW / 2).toFixed(1) +
-            '" y="' + y(quota[i]).toFixed(1) + '" width="' + barW.toFixed(2) +
-            '" height="' + Math.max(0.8, y(0) - y(quota[i])).toFixed(1) + '"/>';
+      if (showQuotaLimit) {
+        for (var i = 0; i < n; i++) {
+          if (quota[i] >= quotaLimit && quota[i] > 0) {
+            svg += '<rect class="req-bar-sat" x="' + (x(i) - barW / 2).toFixed(1) +
+              '" y="' + y(quota[i]).toFixed(1) + '" width="' + barW.toFixed(2) +
+              '" height="' + Math.max(0.8, y(0) - y(quota[i])).toFixed(1) + '"/>';
+          }
         }
+        var ly = y(quotaLimit);
+        svg += '<line class="quota-limit" x1="' + L + '" y1="' + ly.toFixed(1) +
+          '" x2="' + (W - R) + '" y2="' + ly.toFixed(1) + '"/>';
+        svg += '<text class="quota-limit-label" x="' + (L + 4) + '" y="' + (ly - 3).toFixed(1) +
+          '">limit ' + fmtInt(quotaLimit) + '</text>';
       }
-      var ly = y(quotaLimit);
-      svg += '<line class="quota-limit" x1="' + L + '" y1="' + ly.toFixed(1) +
-        '" x2="' + (W - R) + '" y2="' + ly.toFixed(1) + '"/>';
-      svg += '<text class="quota-limit-label" x="' + (L + 4) + '" y="' + (ly - 3).toFixed(1) +
-        '">limit ' + fmtInt(quotaLimit) + '</text>';
+    } else if (stacked) {
+      var cumulative = new Array(n).fill(0);
+      consumers.forEach(function (c) {
+        var lower = cumulative.slice(0);
+        for (var i = 0; i < n; i++) cumulative[i] += c.requests[i] || 0;
+        var color = colorFor(c.id);
+        svg += '<path d="' + bandPath(cumulative, lower) + '" fill="' + color + '" fill-opacity=".17" ' +
+          'stroke="' + color + '" stroke-opacity=".85" stroke-width="1.2" stroke-linejoin="round"/>';
+      });
+      svg += '<path d="' + bandPath(quota, cumulative) + '" fill="url(#extHatch)" ' +
+        'stroke="#f472b6" stroke-width="1.2" stroke-dasharray="3 3" stroke-opacity=".9"/>';
+      svg += '<path class="req-line total-line" d="' + linePath(quota) + '"/>';
+    } else {
+      var totalValues = pts.map(function (p) { return p.requests; });
+      var line = linePath(totalValues);
+      var area = line + 'L' + x(n - 1).toFixed(1) + ' ' + (T + ih) + ' L' + x(0).toFixed(1) + ' ' + (T + ih) + ' Z';
+      svg += '<path d="' + area + '" fill="url(#trafficGrad)"/>';
+      svg += '<path class="req-line" d="' + line + '"/>';
+      svg += '<path d="' + bandPath(quota, totalValues) + '" fill="url(#extHatch)" ' +
+        'stroke="#f472b6" stroke-width="1.2" stroke-dasharray="3 3" stroke-opacity=".9"/>';
     }
 
     var errR = Math.max(3.1, svgScale * 2.0);

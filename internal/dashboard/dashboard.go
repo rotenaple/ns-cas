@@ -293,6 +293,16 @@ func (h *dashHandler) serveDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// quotaLimit returns the burst allowance the chart should draw as its ceiling.
+func (h *dashHandler) quotaLimit() int {
+	h.state.Lock()
+	defer h.state.Unlock()
+	if h.state.BucketLimit > 0 {
+		return h.state.BucketLimit
+	}
+	return h.state.Config().BucketLimit
+}
+
 // ---- Graphical analytics API ----
 
 type analyticsRange struct {
@@ -302,28 +312,32 @@ type analyticsRange struct {
 }
 
 var analyticsRanges = map[string]analyticsRange{
-	"1h":  {60, 60, "Last hour"},
-	"6h":  {72, 300, "Last 6 hours"},
-	"24h": {96, 900, "Last 24 hours"},
-	"7d":  {84, 7200, "Last 7 days"},
-	"30d": {120, 21600, "Last 30 days"},
+	"1h":  {120, 30, "Last hour"},
+	"6h":  {360, 60, "Last 6 hours"},
+	"24h": {288, 300, "Last 24 hours"},
+	"7d":  {336, 1800, "Last 7 days"},
+	"30d": {360, 7200, "Last 30 days"},
 }
 
 type analyticsResponse struct {
-	Range         string              `json:"range"`
-	Label         string              `json:"label"`
-	BucketSeconds int64               `json:"bucketSeconds"`
-	Start         int64               `json:"start"`
-	End           int64               `json:"end"`
-	Points        []db.SeriesPoint    `json:"points"`
-	Consumers     []db.ConsumerSeries `json:"consumers"`
-	Appliances    []db.ApplianceStat  `json:"appliances"`
-	Statuses      db.StatusBreakdown  `json:"statuses"`
-	TotalRequests int64               `json:"totalRequests"`
-	TotalExternal int64               `json:"totalExternal"`
-	TotalErrors   int64               `json:"totalErrors"`
-	AvgLatencyMs  float64             `json:"avgLatencyMs"`
-	PeakRequests  int64               `json:"peakRequests"`
+	Range         string                      `json:"range"`
+	Label         string                      `json:"label"`
+	BucketSeconds int64                       `json:"bucketSeconds"`
+	WindowSeconds int64                       `json:"windowSeconds"`
+	Aligned       bool                        `json:"aligned"`
+	QuotaLimit    int                         `json:"quotaLimit"`
+	Start         int64                       `json:"start"`
+	End           int64                       `json:"end"`
+	Points        []db.SeriesPoint            `json:"points"`
+	Consumers     []db.ConsumerSeries         `json:"consumers"`
+	Latency       []db.ApplianceLatencySeries `json:"latencySources"`
+	Appliances    []db.ApplianceStat          `json:"appliances"`
+	Statuses      db.StatusBreakdown          `json:"statuses"`
+	TotalRequests int64                       `json:"totalRequests"`
+	TotalExternal int64                       `json:"totalExternal"`
+	TotalErrors   int64                       `json:"totalErrors"`
+	AvgLatencyMs  float64                     `json:"avgLatencyMs"`
+	PeakRequests  int64                       `json:"peakRequests"`
 }
 
 type cachedAnalytics struct {
@@ -363,14 +377,20 @@ func (h *dashHandler) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	h.cacheMu.Unlock()
 
-	series, err := h.db.QuerySeries(rng.Buckets, rng.BucketSec, appliance)
+	series, err := h.db.QuerySeries(rng.Buckets, rng.BucketSec, appliance, true)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	points := series.Points
 	if len(points) == 0 {
-		writeJSON(w, analyticsResponse{Range: rngKey, Label: rng.Label, BucketSeconds: rng.BucketSec})
+		writeJSON(w, analyticsResponse{
+			Range:         rngKey,
+			Label:         rng.Label,
+			BucketSeconds: rng.BucketSec,
+			WindowSeconds: db.NSWindowSeconds,
+			QuotaLimit:    h.quotaLimit(),
+		})
 		return
 	}
 	since := time.Unix(points[0].T, 0).UTC()
@@ -384,16 +404,16 @@ func (h *dashHandler) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	percentiles, err := h.db.QueryLatencyPercentiles(points[0].T, len(points), rng.BucketSec, appliance)
+	latency, err := h.db.QueryLatencySeries(points[0].T, len(points), rng.BucketSec, appliance, series.Aligned)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	for i := range points {
-		if i < len(percentiles) {
-			points[i].P50Ms = percentiles[i].P50Ms
-			points[i].P95Ms = percentiles[i].P95Ms
-			points[i].MaxMs = percentiles[i].MaxMs
+		if i < len(latency.Points) {
+			points[i].P50Ms = latency.Points[i].P50Ms
+			points[i].P95Ms = latency.Points[i].P95Ms
+			points[i].MaxMs = latency.Points[i].MaxMs
 		}
 	}
 
@@ -401,10 +421,14 @@ func (h *dashHandler) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 		Range:         rngKey,
 		Label:         rng.Label,
 		BucketSeconds: rng.BucketSec,
+		WindowSeconds: db.NSWindowSeconds,
+		Aligned:       series.Aligned,
+		QuotaLimit:    h.quotaLimit(),
 		Start:         points[0].T,
 		End:           points[len(points)-1].T + rng.BucketSec,
 		Points:        points,
 		Consumers:     series.Consumers,
+		Latency:       latency.ByAppliance,
 		Appliances:    apps,
 		Statuses:      statuses,
 	}
@@ -419,8 +443,8 @@ func (h *dashHandler) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 			latencyWeighted += p.LatencyMs * float64(p.Requests)
 			latencyRequests += p.Requests
 		}
-		if p.Requests > resp.PeakRequests {
-			resp.PeakRequests = p.Requests
+		if used := p.Requests + p.External; used > resp.PeakRequests {
+			resp.PeakRequests = used
 		}
 	}
 	if latencyRequests > 0 {

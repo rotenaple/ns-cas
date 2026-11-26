@@ -389,6 +389,10 @@ func (d *DB) QueryDistinctAppliances() ([]string, error) {
 
 // ---- Graphical dashboard queries ----
 
+// NSWindowSeconds is the burst allocation period reported by NationStates.
+// It is the natural bucket width for quota-accurate graphs.
+const NSWindowSeconds int64 = 30
+
 // SeriesPoint is one bucket in the request-volume time series.
 type SeriesPoint struct {
 	T         int64   `json:"t"` // bucket start, unix seconds
@@ -416,6 +420,7 @@ type ConsumerSeries struct {
 type SeriesResult struct {
 	Points    []SeriesPoint
 	Consumers []ConsumerSeries
+	Aligned   bool // buckets follow the NS reset phase instead of the Unix epoch
 }
 
 // maxConsumerSeries caps how many appliance series are returned. The smallest
@@ -423,21 +428,103 @@ type SeriesResult struct {
 // readable; the appliance activity card still shows every appliance.
 const maxConsumerSeries = 8
 
+// bucketStart returns the start of the bucket containing v. When aligned, the
+// bucket grid is shifted by phase so it follows the NS reset boundaries.
+func bucketStart(v, bucketSec, phase int64, aligned bool) int64 {
+	if bucketSec <= 0 {
+		return v
+	}
+	if !aligned {
+		return floorDiv(v, bucketSec) * bucketSec
+	}
+	return floorDiv(v-phase, bucketSec)*bucketSec + phase
+}
+
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	if a%b != 0 && (a < 0) != (b < 0) {
+		q--
+	}
+	return q
+}
+
+// bucketExpression returns the SQL expression that maps api_recv_at to a
+// bucket start. It must stay in sync with bucketStart.
+func bucketExpression(bucketSec, phase int64, aligned bool) (string, []interface{}) {
+	if !aligned {
+		return "CAST(strftime('%s', api_recv_at) AS INTEGER) / ? * ?",
+			[]interface{}{bucketSec, bucketSec}
+	}
+	// api_recv_at + ns_reset is the predicted next reset. The -30 then moves
+	// back into the window the response belongs to. Rows without a usable reset
+	// countdown fall back to their receive time on the same shifted grid.
+	expr := fmt.Sprintf(`CASE WHEN ns_reset IS NOT NULL AND ns_reset > 0
+		THEN ((((CAST(strftime('%%s', api_recv_at) AS INTEGER) + ns_reset - %d - ?) / ? * ?) + ?))
+		ELSE (((CAST(strftime('%%s', api_recv_at) AS INTEGER) - ?) / ? * ? + ?))
+	END`, NSWindowSeconds)
+	return expr, []interface{}{phase, bucketSec, bucketSec, phase, phase, bucketSec, bucketSec, phase}
+}
+
+// nsWindowPhase returns the phase of the most recent NS reset boundary relative
+// to bucketSec. It returns false when no row carries a usable reset countdown.
+func (d *DB) nsWindowPhase(bucketSec int64, appliance string) (int64, bool) {
+	if bucketSec <= 0 {
+		return 0, false
+	}
+	query := `
+		SELECT CAST(strftime('%s', api_recv_at) AS INTEGER) + ns_reset
+		FROM api_logs
+		WHERE api_recv_at IS NOT NULL AND ns_reset IS NOT NULL AND ns_reset > 0`
+	var args []interface{}
+	if appliance != "" {
+		query += " AND appliance_id = ?"
+		args = append(args, appliance)
+	}
+	query += " ORDER BY api_recv_at DESC LIMIT 1"
+
+	var boundary int64
+	if err := d.db.QueryRow(query, args...).Scan(&boundary); err != nil {
+		return 0, false
+	}
+	phase := boundary % bucketSec
+	if phase < 0 {
+		phase += bucketSec
+	}
+	return phase, true
+}
+
 // QuerySeries buckets api_logs into bucketSec-second buckets and returns
 // exactly `buckets` points ending with the current bucket. Empty buckets are
 // filled with zeroes so charts have a continuous x-axis. The per-appliance
 // breakdown is produced in the same scan. An optional appliance filter narrows
 // the result.
-func (d *DB) QuerySeries(buckets int, bucketSec int64, appliance string) (SeriesResult, error) {
+//
+// When alignNS is true, buckets are phase-aligned to the reset countdown
+// reported by NationStates. ratelimit-reset is a countdown, not an allocation
+// length, but api_recv_at + ns_reset does identify the end of the window that
+// request belonged to. That lets the chart group requests by the same 30-second
+// quota period NS actually enforced instead of by an arbitrary clock minute.
+func (d *DB) QuerySeries(buckets int, bucketSec int64, appliance string, alignNS bool) (SeriesResult, error) {
+	return d.querySeries(buckets, bucketSec, appliance, alignNS, time.Now().UTC())
+}
+
+func (d *DB) querySeries(buckets int, bucketSec int64, appliance string, alignNS bool, now time.Time) (SeriesResult, error) {
 	if buckets <= 0 || bucketSec <= 0 {
 		return SeriesResult{}, nil
 	}
 
-	last := time.Now().UTC().Unix() / bucketSec * bucketSec
+	var phase int64
+	aligned := false
+	if alignNS {
+		phase, aligned = d.nsWindowPhase(bucketSec, appliance)
+	}
+
+	last := bucketStart(now.Unix(), bucketSec, phase, aligned)
 	start := last - int64(buckets-1)*bucketSec
+	bucketExpr, bucketArgs := bucketExpression(bucketSec, phase, aligned)
 
 	query := `
-		SELECT CAST(strftime('%s', api_recv_at) AS INTEGER) / ? * ? AS bucket,
+		SELECT ` + bucketExpr + ` AS bucket,
 		       appliance_id,
 		       COUNT(*),
 		       COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END),0),
@@ -448,7 +535,7 @@ func (d *DB) QuerySeries(buckets int, bucketSec int64, appliance string) (Series
 		       COALESCE(SUM(estimated_latency_ms),0)
 		FROM api_logs
 		WHERE api_recv_at >= ?`
-	args := []interface{}{bucketSec, bucketSec, time.Unix(start, 0).UTC()}
+	args := append(append([]interface{}{}, bucketArgs...), time.Unix(start, 0).UTC())
 	if appliance != "" {
 		query += " AND appliance_id = ?"
 		args = append(args, appliance)
@@ -461,7 +548,7 @@ func (d *DB) QuerySeries(buckets int, bucketSec int64, appliance string) (Series
 	}
 	defer rows.Close()
 
-	res := SeriesResult{Points: make([]SeriesPoint, buckets)}
+	res := SeriesResult{Points: make([]SeriesPoint, buckets), Aligned: aligned}
 	for i := range res.Points {
 		res.Points[i].T = start + int64(i)*bucketSec
 	}
@@ -533,31 +620,60 @@ func (d *DB) QuerySeries(buckets int, bucketSec int64, appliance string) (Series
 
 // LatencyPercentiles summarises the latency distribution in one bucket.
 type LatencyPercentiles struct {
-	P50Ms float64
-	P95Ms float64
-	MaxMs float64
+	P50Ms float64 `json:"p50Ms"`
+	P95Ms float64 `json:"p95Ms"`
+	MaxMs float64 `json:"maxMs"`
+	Count int64   `json:"count"`
 }
 
-// QueryLatencyPercentiles computes p50, p95 and max latency per bucket. The
-// series average hides a single slow request, which is exactly what backs up the
-// queue, so the chart plots the distribution instead of only the mean.
-func (d *DB) QueryLatencyPercentiles(start int64, buckets int, bucketSec int64, appliance string) ([]LatencyPercentiles, error) {
+// ApplianceLatencySeries is one source's per-bucket latency distribution. The
+// arrays are aligned with the analytics Points slice they are returned with.
+type ApplianceLatencySeries struct {
+	ApplianceID string    `json:"id"`
+	Samples     []int64   `json:"samples"`
+	P50Ms       []float64 `json:"p50Ms"`
+	P95Ms       []float64 `json:"p95Ms"`
+	MaxMs       []float64 `json:"maxMs"`
+}
+
+// LatencySeriesResult holds the aggregate distribution and, optionally, the
+// same distribution split by appliance.
+type LatencySeriesResult struct {
+	Points      []LatencyPercentiles
+	ByAppliance []ApplianceLatencySeries
+}
+
+// QueryLatencySeries computes p50, p95 and max latency per bucket. The series
+// average hides a single slow request, which is exactly what backs up the
+// queue, so the chart plots the distribution instead of only the mean. The
+// per-appliance split keeps sources with different network overhead comparable
+// without folding them into one misleading global percentile.
+func (d *DB) QueryLatencySeries(start int64, buckets int, bucketSec int64, appliance string, alignNS bool) (LatencySeriesResult, error) {
 	if buckets <= 0 || bucketSec <= 0 {
-		return nil, nil
+		return LatencySeriesResult{}, nil
 	}
 
-	query := `
+	phase := int64(0)
+	aligned := alignNS
+	if aligned {
+		phase = start % bucketSec
+		if phase < 0 {
+			phase += bucketSec
+		}
+	}
+	bucketExpr, bucketArgs := bucketExpression(bucketSec, phase, aligned)
+	rowsQuery := `
 		WITH rows AS (
-			SELECT CAST(strftime('%s', api_recv_at) AS INTEGER) / ? * ? AS bucket,
+			SELECT ` + bucketExpr + ` AS bucket,
 			       estimated_latency_ms AS lat
 			FROM api_logs
 			WHERE api_recv_at >= ? AND estimated_latency_ms IS NOT NULL`
-	args := []interface{}{bucketSec, bucketSec, time.Unix(start, 0).UTC()}
+	args := append(append([]interface{}{}, bucketArgs...), time.Unix(start, 0).UTC())
 	if appliance != "" {
-		query += " AND appliance_id = ?"
+		rowsQuery += " AND appliance_id = ?"
 		args = append(args, appliance)
 	}
-	query += `
+	rowsQuery += `
 		),
 		ranked AS (
 			SELECT bucket, lat,
@@ -565,7 +681,7 @@ func (d *DB) QueryLatencyPercentiles(start int64, buckets int, bucketSec int64, 
 			       COUNT(*) OVER (PARTITION BY bucket) AS cnt
 			FROM rows
 		)
-		SELECT bucket,
+		SELECT bucket, MAX(cnt),
 		       MAX(CASE WHEN rn <= (cnt + 1) / 2 THEN lat END),
 		       MAX(CASE WHEN rn <= (cnt * 95 + 99) / 100 THEN lat END),
 		       MAX(lat)
@@ -573,25 +689,108 @@ func (d *DB) QueryLatencyPercentiles(start int64, buckets int, bucketSec int64, 
 		GROUP BY bucket
 		ORDER BY bucket`
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.Query(rowsQuery, args...)
 	if err != nil {
-		return nil, err
+		return LatencySeriesResult{}, err
 	}
 	defer rows.Close()
 
-	out := make([]LatencyPercentiles, buckets)
+	result := LatencySeriesResult{Points: make([]LatencyPercentiles, buckets)}
 	for rows.Next() {
 		var bucket int64
 		var p LatencyPercentiles
-		if err := rows.Scan(&bucket, &p.P50Ms, &p.P95Ms, &p.MaxMs); err != nil {
-			return nil, err
+		if err := rows.Scan(&bucket, &p.Count, &p.P50Ms, &p.P95Ms, &p.MaxMs); err != nil {
+			return LatencySeriesResult{}, err
 		}
 		i := (bucket - start) / bucketSec
 		if i >= 0 && i < int64(buckets) {
-			out[i] = p
+			result.Points[i] = p
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return LatencySeriesResult{}, err
+	}
+
+	sourceQuery := `
+		WITH rows AS (
+			SELECT ` + bucketExpr + ` AS bucket,
+			       appliance_id,
+			       estimated_latency_ms AS lat
+			FROM api_logs
+			WHERE api_recv_at >= ? AND estimated_latency_ms IS NOT NULL`
+	sourceArgs := append(append([]interface{}{}, bucketArgs...), time.Unix(start, 0).UTC())
+	if appliance != "" {
+		sourceQuery += " AND appliance_id = ?"
+		sourceArgs = append(sourceArgs, appliance)
+	}
+	sourceQuery += `
+		),
+		ranked AS (
+			SELECT bucket, appliance_id, lat,
+			       ROW_NUMBER() OVER (PARTITION BY bucket, appliance_id ORDER BY lat) AS rn,
+			       COUNT(*) OVER (PARTITION BY bucket, appliance_id) AS cnt
+			FROM rows
+		)
+		SELECT bucket, appliance_id, MAX(cnt),
+		       MAX(CASE WHEN rn <= (cnt + 1) / 2 THEN lat END),
+		       MAX(CASE WHEN rn <= (cnt * 95 + 99) / 100 THEN lat END),
+		       MAX(lat)
+		FROM ranked
+		GROUP BY bucket, appliance_id
+		ORDER BY bucket, appliance_id`
+
+	sourceRows, err := d.db.Query(sourceQuery, sourceArgs...)
+	if err != nil {
+		return LatencySeriesResult{}, err
+	}
+	defer sourceRows.Close()
+
+	byID := make(map[string]*ApplianceLatencySeries)
+	sourceTotal := make(map[string]int64)
+	for sourceRows.Next() {
+		var bucket int64
+		var id string
+		var p LatencyPercentiles
+		if err := sourceRows.Scan(&bucket, &id, &p.Count, &p.P50Ms, &p.P95Ms, &p.MaxMs); err != nil {
+			return LatencySeriesResult{}, err
+		}
+		i := (bucket - start) / bucketSec
+		if i < 0 || i >= int64(buckets) {
+			continue
+		}
+		s := byID[id]
+		if s == nil {
+			s = &ApplianceLatencySeries{
+				ApplianceID: id,
+				Samples:     make([]int64, buckets),
+				P50Ms:       make([]float64, buckets),
+				P95Ms:       make([]float64, buckets),
+				MaxMs:       make([]float64, buckets),
+			}
+			byID[id] = s
+		}
+		s.Samples[i] = p.Count
+		s.P50Ms[i] = p.P50Ms
+		s.P95Ms[i] = p.P95Ms
+		s.MaxMs[i] = p.MaxMs
+		sourceTotal[id] += p.Count
+	}
+	if err := sourceRows.Err(); err != nil {
+		return LatencySeriesResult{}, err
+	}
+
+	result.ByAppliance = make([]ApplianceLatencySeries, 0, len(byID))
+	for _, s := range byID {
+		result.ByAppliance = append(result.ByAppliance, *s)
+	}
+	sort.Slice(result.ByAppliance, func(i, j int) bool {
+		a, b := result.ByAppliance[i], result.ByAppliance[j]
+		if sourceTotal[a.ApplianceID] == sourceTotal[b.ApplianceID] {
+			return a.ApplianceID < b.ApplianceID
+		}
+		return sourceTotal[a.ApplianceID] > sourceTotal[b.ApplianceID]
+	})
+	return result, nil
 }
 
 // ApplianceStat aggregates one appliance's activity over a period.

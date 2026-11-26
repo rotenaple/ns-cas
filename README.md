@@ -225,7 +225,7 @@ walked straight back into another 429.
 - **Hard lockdown on 429** — blocks all dispatch for the reported penalty duration; resumes at full allowance afterwards
 - **Stale ticket reaper** — expired tickets (>10 s) reclaimed so crashed appliances never leak in-flight slots
 - **Legacy interference measurement** — quantifies quota consumed by uncoordinated scripts between dispatch and response
-- **Live dashboard** — responsive, auto-refreshing dark UI at `/dashboard` with live quota rings, a request-volume chart (1h–30d) that switches between total and stacked-by-consumer views with external quota consumption, a p50/p95/max latency plot below it, response-health and per-appliance breakdowns, and drill-down tables
+- **Live dashboard** - responsive, auto-refreshing dark UI at `/dashboard` with live quota rings, an NS-window-aligned request-volume chart (30-second buckets for 1h, with a quota ceiling and saturation markers) that switches between total and stacked-by-consumer views with external quota consumption, a p50/p95/max latency plot that can be viewed overall or per source, response-health and per-appliance breakdowns, and drill-down tables
 - **Graceful shutdown** — `SIGTERM` drains the queue and closes SQLite cleanly
 
 ---

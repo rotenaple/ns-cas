@@ -135,6 +135,81 @@ acquire call, so an appliance with 9 requests waiting signals 10 units, not 1.
 
 ---
 
+## Per-Appliance Fairness
+
+Class quotas divide the bucket by work type, but they do not stop a single appliance
+in one class from consuming the whole burst. CAS therefore also tracks **grants per
+appliance per NationStates window**:
+
+- Every acquire attempt registers that appliance as having demand. Active demand is
+  remembered for `CAS_APPLIANCE_ACTIVE_WINDOW_MULT` policy windows (default `2`, i.e.
+  about 60 s at a 30 s NS window), so a bursty peer cannot drain a fresh bucket during a
+  quiet gap between an intermittent appliance's requests.
+- When **two or more appliances** have shown demand within that horizon, each appliance
+  may receive at most `floor(BucketLimit × CAS_APPLIANCE_MAX_FRACTION)` tickets in the
+  current window. The default fraction is `0.7`, so a 50-request bucket gives each active
+  appliance 35 slots.
+- When **only one appliance** has shown demand within that horizon, no proportional cap
+  applies and that appliance can use the full bucket. A single-appliance deployment is
+  therefore unaffected.
+- `CAS_APPLIANCE_MAX_PER_WINDOW` adds an optional absolute ceiling per appliance
+  (`0` disables it). It applies even when only one appliance has demand.
+- Grant counters reset whenever a new NS quota window opens, so a bursty appliance gets
+  a fresh share afterwards. Demand timestamps are retained for the active-demand horizon
+  so fairness survives window boundaries and short inter-request gaps.
+
+The cap is applied both to immediate grants and to long-polled queue grants. A capped
+request stays queued rather than failing, and the dispatcher skips over capped
+appliances to serve other waiting appliances, so a bursty client cannot sit on top of
+the queue. Priority classes, aging and the shared spill pool still decide *order* and
+*which quota bucket* a request uses; fairness only adds a per-appliance ceiling.
+
+Because the cap reserves headroom for other appliances, the bucket can be left partly
+unused if the other appliance does not consume its share. In particular, a peer that has
+gone quiet remains counted for up to `CAS_APPLIANCE_ACTIVE_WINDOW_MULT × policy window`
+seconds (60 s by default), so expect up to a minute of reserved headroom after its last
+request before a solo appliance regains the full bucket. That is intentional: the goal
+is to prevent one appliance from monopolizing bursts across realistic 15–60 s polling
+gaps, not to guarantee maximum utilization in every window.
+
+---
+
+## Ticket Lifetime and Abandoned Requests
+
+Tickets expire after `CAS_TICKET_TTL_SEC` (default **10 s**). The short TTL is
+deliberate. NationStates sometimes hangs a request; the client is expected to abandon
+that request, treat the consumed quota as lost, and move on. The reaper then releases
+the in-flight ticket within about a second of the TTL, so one hung request does not
+hold up the rest of the system.
+
+Both abandon paths — a live `status_code=0` report and a ticket reclaimed by the
+reaper — consume one slot from the local budget rather than returning it. The request
+may already have spent quota at NationStates even though no headers arrived, so
+`LostQuotaSlots` is subtracted from availability until fresh headers re-anchor the
+view or a new NS window starts. `/status` exposes `lost_quota_slots`; a later normal
+report replaces the provisional loss with NS's authoritative `ratelimit-remaining`
+instead of compounding it.
+
+A late `/report` for a token the reaper already reclaimed is an **expected abandon**,
+not an anomaly: CAS remembers recently reaped tokens, counts the report in
+`abandoned_reports`, and does not write an `unmatched_token` anomaly. The `/status`
+endpoint exposes lifetime `expired_tickets`, `abandoned_reports`, and
+`abandoned_requests` counters, plus the live per-appliance window usage and cap.
+
+A client that gives up on a hung request while its ticket is still live can report
+`status_code=0` with sentinel negative quota fields (`ns_remaining`, `ns_reset`,
+`ns_rate_limit` may all be `-1`). CAS releases the ticket, increments
+`abandoned_requests`, and charges the slot as lost (`lost_quota_slots`), but
+deliberately skips `NoteHeaders`, `NoteLegacyUsage`, and external-usage accounting
+because there are no real NS headers. The request is not written to `api_logs`, since
+the sentinel values would distort the dashboard's external-usage and latency series.
+This is the normal abandon path, not an anomaly.
+
+The 30 s long-poll timeout is independent of the ticket TTL: a client waiting in the
+queue is not holding a ticket yet, and the queue/HTTP behavior is unchanged.
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -146,6 +221,10 @@ acquire call, so an appliance with 9 requests waiting signals 10 units, not 1.
 | `CAS_DB_PATH` | `/data/cas.db` | SQLite database path |
 | `CAS_AGING_WEIGHT` | `1.0` | Starvation prevention: rate at which low-priority tickets age into higher priority |
 | `CAS_MAX_QUEUE` | `100` | Max long-poll connections before returning 503 |
+| `CAS_TICKET_TTL_SEC` | `10` | Ticket lifetime before the reaper reclaims the slot. Keep it short: abandoned/hung NS calls should not hold capacity |
+| `CAS_APPLIANCE_MAX_FRACTION` | `0.7` | Per-appliance share of `BucketLimit` while multiple appliances have demand; `>=1` disables the proportional cap |
+| `CAS_APPLIANCE_MAX_PER_WINDOW` | `0` | Absolute per-appliance ticket cap per window; `0` disables it |
+| `CAS_APPLIANCE_ACTIVE_WINDOW_MULT` | `2` | Number of policy windows an appliance's recent demand keeps it counted as active for fairness (minimum effective 1) |
 | `CAS_BUCKET_LIMIT` | `50` | Fallback burst allowance, used until `ratelimit-limit` arrives |
 | `CAS_POLICY_WINDOW_SEC` | `30` | Fallback for the `w=` component of `ratelimit-policy` |
 | `CAS_SUSTAINED_LIMIT` | `300` | Initial dispatches allowed per sustained window |
@@ -219,11 +298,12 @@ walked straight back into another 429.
 - **Header-driven quota** — allowance, window length and budget all come from `ratelimit-limit` / `ratelimit-policy` / `ratelimit-remaining`, never from a local model
 - **Sustained budget** — caps dispatches across the penalty window, whose length is learned from the `Retry-After` NS reports; the allowance halves on a 429 and recovers one request per clean window
 - **Class-based quota allocation** — at each window boundary, slots are divided across `P1_HIGH / P2_MEDIUM / P3_LOW` proportionally by demand with configurable hard ceilings; a shared spill pool absorbs unused budget
+- **Per-appliance fairness** — when several appliances have shown recent demand, each is capped to a configurable fraction of the bucket; a lone appliance can still use the full bucket
 - **Priority scheduling** — `P1_HIGH` / `P2_MEDIUM` / `P3_LOW` with aging-based starvation prevention
 - **Cold-start safety** — boots with `LocalRemaining = 1` until first telemetry calibrates state
 - **Stale-figure recovery** — a reported remaining older than the policy window is discarded rather than allowed to wedge dispatch
 - **Hard lockdown on 429** — blocks all dispatch for the reported penalty duration; resumes at full allowance afterwards
-- **Stale ticket reaper** — expired tickets (>10 s) reclaimed so crashed appliances never leak in-flight slots
+- **Short ticket reaper** — tickets older than `CAS_TICKET_TTL_SEC` (default 10 s) are reclaimed so an abandoned/hung NS request never leaks an in-flight slot; the slot is charged as lost quota and late reports are counted as expected abandons, not anomalies
 - **Legacy interference measurement** — quantifies quota consumed by uncoordinated scripts between dispatch and response
 - **Live dashboard** - responsive, auto-refreshing dark UI at `/dashboard` with live quota rings, an NS-window-aligned request-volume chart (30-second buckets for 1h, with a quota ceiling and saturation markers) that switches between total and stacked-by-consumer views with external quota consumption, a p50/p95/max latency plot that can be viewed overall or per source, response-health and per-appliance breakdowns, and drill-down tables
 - **Graceful shutdown** — `SIGTERM` drains the queue and closes SQLite cleanly

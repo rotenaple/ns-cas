@@ -21,6 +21,16 @@ services:
       # CAS_KEY_FILE: "/certs/cas.key"
       CAS_AGING_WEIGHT: "${CAS_AGING_WEIGHT:-1.0}"
       CAS_MAX_QUEUE: "${CAS_MAX_QUEUE:-100}"
+      # Tickets are intentionally short-lived: a hung NS request is abandoned by
+      # the client, and the slot is returned quickly.
+      CAS_TICKET_TTL_SEC: "${CAS_TICKET_TTL_SEC:-10}"
+      # Per-appliance fairness: when several appliances have had recent demand,
+      # each is capped to this fraction of the bucket (>=1 disables the cap).
+      CAS_APPLIANCE_MAX_FRACTION: "${CAS_APPLIANCE_MAX_FRACTION:-0.7}"
+      # Optional absolute per-appliance cap; 0 disables it.
+      CAS_APPLIANCE_MAX_PER_WINDOW: "${CAS_APPLIANCE_MAX_PER_WINDOW:-0}"
+      # How many policy windows recent demand keeps a peer in the fairness set.
+      CAS_APPLIANCE_ACTIVE_WINDOW_MULT: "${CAS_APPLIANCE_ACTIVE_WINDOW_MULT:-2}"
       # Cold-start fallbacks only. CAS runs on the rate-limit headers NationStates
       # returns (ratelimit-limit, ratelimit-policy, ratelimit-remaining) and on
       # Retry-After for penalties, so these apply until the first report arrives.

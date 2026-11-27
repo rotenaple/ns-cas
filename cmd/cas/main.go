@@ -38,12 +38,16 @@ func main() {
 	// a real penalty duration.
 	defaults := state.DefaultConfig()
 	cfg := state.Config{
-		BucketLimit:        envInt("CAS_BUCKET_LIMIT", defaults.BucketLimit),
-		PolicyWindowSec:    envInt("CAS_POLICY_WINDOW_SEC", defaults.PolicyWindowSec),
-		SustainedLimit:     envInt("CAS_SUSTAINED_LIMIT", defaults.SustainedLimit),
-		SustainedWindowSec: envInt("CAS_SUSTAINED_WINDOW_SEC", defaults.SustainedWindowSec),
-		SustainedMinLimit:  envInt("CAS_SUSTAINED_MIN_LIMIT", defaults.SustainedMinLimit),
-		SustainedMaxLimit:  envInt("CAS_SUSTAINED_MAX_LIMIT", defaults.SustainedMaxLimit),
+		BucketLimit:               envInt("CAS_BUCKET_LIMIT", defaults.BucketLimit),
+		PolicyWindowSec:           envInt("CAS_POLICY_WINDOW_SEC", defaults.PolicyWindowSec),
+		SustainedLimit:            envInt("CAS_SUSTAINED_LIMIT", defaults.SustainedLimit),
+		SustainedWindowSec:        envInt("CAS_SUSTAINED_WINDOW_SEC", defaults.SustainedWindowSec),
+		SustainedMinLimit:         envInt("CAS_SUSTAINED_MIN_LIMIT", defaults.SustainedMinLimit),
+		SustainedMaxLimit:         envInt("CAS_SUSTAINED_MAX_LIMIT", defaults.SustainedMaxLimit),
+		TicketTTLSec:              envInt("CAS_TICKET_TTL_SEC", defaults.TicketTTLSec),
+		ApplianceMaxFraction:      envFloat("CAS_APPLIANCE_MAX_FRACTION", defaults.ApplianceMaxFraction),
+		ApplianceMaxPerWindow:     envInt("CAS_APPLIANCE_MAX_PER_WINDOW", defaults.ApplianceMaxPerWindow),
+		ApplianceActiveWindowMult: envInt("CAS_APPLIANCE_ACTIVE_WINDOW_MULT", defaults.ApplianceActiveWindowMult),
 	}
 
 	log.Printf("[cas] starting — port=%s db=%s aging_weight=%.2f max_queue=%d",
@@ -51,6 +55,8 @@ func main() {
 	log.Printf("[cas] fallback limits — burst=%d policy_window=%ds sustained=%d/%ds sustained_bounds=[%d,%d] (headers override)",
 		cfg.BucketLimit, cfg.PolicyWindowSec, cfg.SustainedLimit, cfg.SustainedWindowSec,
 		cfg.SustainedMinLimit, cfg.SustainedMaxLimit)
+	log.Printf("[cas] fairness — appliance_max_fraction=%.2f appliance_max_per_window=%d (0=disabled) appliance_active_window_mult=%d ticket_ttl=%ds",
+		cfg.ApplianceMaxFraction, cfg.ApplianceMaxPerWindow, cfg.ApplianceActiveWindowMult, cfg.TicketTTLSec)
 
 	// ---- Database ----
 	database, err := db.Open(dbPath)

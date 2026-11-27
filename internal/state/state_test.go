@@ -7,12 +7,15 @@ import (
 
 func testConfig() Config {
 	return Config{
-		BucketLimit:        50,
-		PolicyWindowSec:    30,
-		SustainedLimit:     10,
-		SustainedWindowSec: 900,
-		SustainedMinLimit:  2,
-		SustainedMaxLimit:  20,
+		BucketLimit:               50,
+		PolicyWindowSec:           30,
+		SustainedLimit:            10,
+		SustainedWindowSec:        900,
+		SustainedMinLimit:         2,
+		SustainedMaxLimit:         20,
+		TicketTTLSec:              10,
+		ApplianceMaxFraction:      0.7,
+		ApplianceActiveWindowMult: 2,
 	}
 }
 
@@ -399,6 +402,10 @@ func TestNewClampsInconsistentConfig(t *testing.T) {
 	if s.Config().SustainedMaxLimit < 10 {
 		t.Errorf("SustainedMaxLimit = %d, want it raised to at least the minimum", s.Config().SustainedMaxLimit)
 	}
+	if s.Config().ApplianceActiveWindowMult != DefaultApplianceActiveWindowMult {
+		t.Errorf("ApplianceActiveWindowMult = %d, want the default %d for a zero value",
+			s.Config().ApplianceActiveWindowMult, DefaultApplianceActiveWindowMult)
+	}
 }
 
 func TestOutOfOrderConcurrentReportDoesNotReopenWindow(t *testing.T) {
@@ -422,5 +429,173 @@ func TestOutOfOrderConcurrentReportDoesNotReopenWindow(t *testing.T) {
 	}
 	if s.LocalRemaining != 45 {
 		t.Errorf("LocalRemaining = %d, want lower 45 preserved", s.LocalRemaining)
+	}
+}
+
+func TestApplianceFairShareAppliesOnlyWhenOthersHaveDemand(t *testing.T) {
+	s := calibrated(t)
+
+	// A lone appliance may use the whole bucket: no proportional cap.
+	s.NoteApplianceDemand("bursty")
+	if cap := s.ApplianceGrantCap(); cap != 0 {
+		t.Fatalf("ApplianceGrantCap() = %d with one appliance, want 0 (unlimited)", cap)
+	}
+	for i := 0; i < 50; i++ {
+		if !s.CanGrantAppliance("bursty") {
+			t.Fatalf("lone appliance was blocked after %d grants", i)
+		}
+		s.NoteApplianceGrant("bursty")
+	}
+	if !s.CanGrantAppliance("bursty") {
+		t.Fatal("a lone appliance must be allowed to reach the full bucket")
+	}
+
+	// As soon as a second appliance has demand, the bursty appliance is over
+	// its fair share and must yield.
+	s.NoteApplianceDemand("pinger")
+	if cap := s.ApplianceGrantCap(); cap != 35 {
+		t.Fatalf("ApplianceGrantCap() = %d, want floor(50 × 0.7) = 35", cap)
+	}
+	if s.CanGrantAppliance("bursty") {
+		t.Error("bursty appliance should be capped once another appliance has demand")
+	}
+	if !s.CanGrantAppliance("pinger") {
+		t.Error("the other appliance must still be able to make progress")
+	}
+}
+
+func TestApplianceAbsoluteCapAppliesToSingleAppliance(t *testing.T) {
+	cfg := testConfig()
+	cfg.ApplianceMaxPerWindow = 7
+	s := New(cfg)
+
+	s.NoteApplianceDemand("solo")
+	if cap := s.ApplianceGrantCap(); cap != 7 {
+		t.Fatalf("ApplianceGrantCap() = %d, want the absolute cap 7", cap)
+	}
+	for i := 0; i < 7; i++ {
+		if !s.CanGrantAppliance("solo") {
+			t.Fatalf("blocked before the absolute cap after %d grants", i)
+		}
+		s.NoteApplianceGrant("solo")
+	}
+	if s.CanGrantAppliance("solo") {
+		t.Error("expected the absolute per-window cap to block the 8th grant")
+	}
+}
+
+func TestApplianceFairnessResetsWithNewWindow(t *testing.T) {
+	s := calibrated(t)
+	s.NoteApplianceDemand("a")
+	s.NoteApplianceDemand("b")
+	s.NoteApplianceGrant("a")
+	s.NoteApplianceGrant("b")
+
+	// Age the quota view out; CanDispatch opens a fresh window and resets the
+	// fairness counters along with the class budgets.
+	s.WindowEndTime = time.Now().Add(-time.Second)
+	if !s.CanDispatch() {
+		t.Fatal("expected a fresh window to release dispatch")
+	}
+
+	if len(s.ApplianceDemand) != 0 {
+		t.Errorf("ApplianceDemand = %v, want it cleared for the new window", s.ApplianceDemand)
+	}
+	if len(s.ApplianceGrants) != 0 {
+		t.Errorf("ApplianceGrants = %v, want it cleared for the new window", s.ApplianceGrants)
+	}
+}
+
+func TestRecentDemandAppliesFairShareAtNextWindow(t *testing.T) {
+	s := calibrated(t)
+	s.NoteApplianceDemand("bursty")
+	s.NoteApplianceDemand("pinger")
+
+	// Roll into a fresh quota window. Current-window demand counts clear, but
+	// both appliances were active moments ago, so the cap must still apply
+	// before either of them makes its first request in the new window.
+	s.WindowEndTime = time.Now().Add(-time.Second)
+	if !s.CanDispatch() {
+		t.Fatal("expected a fresh window to release dispatch")
+	}
+	if len(s.ApplianceDemand) != 0 {
+		t.Errorf("ApplianceDemand = %v, want current-window demand cleared", s.ApplianceDemand)
+	}
+	if cap := s.ApplianceGrantCap(); cap != 35 {
+		t.Errorf("ApplianceGrantCap() = %d after a recent-window roll, want 35", cap)
+	}
+
+	// Once the peer has been idle for the active-demand horizon (two policy
+	// windows = 60 s by default), the remaining appliance is genuinely alone and
+	// may use the full bucket again.
+	s.ApplianceLastDemand["pinger"] = time.Now().Add(-45 * time.Second)
+	if cap := s.ApplianceGrantCap(); cap != 35 {
+		t.Errorf("ApplianceGrantCap() = %d with a 45s-idle peer, want 35 (within 60s horizon)", cap)
+	}
+	s.ApplianceLastDemand["pinger"] = time.Now().Add(-61 * time.Second)
+	if cap := s.ApplianceGrantCap(); cap != 0 {
+		t.Errorf("ApplianceGrantCap() = %d after peer inactivity beyond the 60s horizon, want 0 (unlimited)", cap)
+	}
+}
+
+func TestApplianceActiveWindowMultiplierIsConfigurable(t *testing.T) {
+	cfg := testConfig()
+	cfg.ApplianceActiveWindowMult = 3 // 3 × 30 s = 90 s
+	s := New(cfg)
+	s.NoteApplianceDemand("solo")
+	s.NoteApplianceDemand("peer")
+
+	s.ApplianceLastDemand["peer"] = time.Now().Add(-75 * time.Second)
+	if cap := s.ApplianceGrantCap(); cap != 35 {
+		t.Errorf("ApplianceGrantCap() = %d with a 75s-idle peer and 90s horizon, want 35", cap)
+	}
+	s.ApplianceLastDemand["peer"] = time.Now().Add(-91 * time.Second)
+	if cap := s.ApplianceGrantCap(); cap != 0 {
+		t.Errorf("ApplianceGrantCap() = %d with a 91s-idle peer and 90s horizon, want 0", cap)
+	}
+}
+
+func TestTicketTTLDefaultsToShortTenSeconds(t *testing.T) {
+	s := New(testConfig())
+	if got := s.TicketTTL(); got != 10*time.Second {
+		t.Errorf("TicketTTL() = %s, want the 10s default", got)
+	}
+	if got := New(Config{}).TicketTTL(); got != time.Duration(DefaultTicketTTLSec)*time.Second {
+		t.Errorf("TicketTTL() with unset config = %s, want %ds", got, DefaultTicketTTLSec)
+	}
+}
+
+func TestTicketExpiryUsesConfiguredTTL(t *testing.T) {
+	cfg := testConfig()
+	cfg.TicketTTLSec = 4
+	s := New(cfg)
+	now := time.Now()
+
+	s.ActiveTickets["old"] = &ActiveTicket{
+		Token: "old-token", ApplianceID: "a", IssuedAt: now.Add(-5 * time.Second),
+	}
+	s.ActiveTickets["fresh"] = &ActiveTicket{
+		Token: "fresh-token", ApplianceID: "b", IssuedAt: now.Add(-3 * time.Second),
+	}
+	s.InFlight = 2
+
+	expired := s.ExpireTickets(now)
+	if len(expired) != 1 || expired[0].Token != "old-token" {
+		t.Fatalf("ExpireTickets() = %v, want only the 5s-old ticket at a 4s TTL", expired)
+	}
+	if s.InFlight != 1 {
+		t.Errorf("InFlight = %d, want 1 after reclaiming one ticket", s.InFlight)
+	}
+	if s.ExpiredTickets != 1 {
+		t.Errorf("ExpiredTickets = %d, want 1", s.ExpiredTickets)
+	}
+	if _, ok := s.ActiveTickets["fresh"]; !ok {
+		t.Error("the ticket younger than the configured TTL must survive")
+	}
+	if !s.ConsumeExpiredToken("old-token", now) {
+		t.Error("expected the reclaimed token to be recognised as an expected abandon")
+	}
+	if s.ConsumeExpiredToken("old-token", now) {
+		t.Error("an expired token must only be consumed once")
 	}
 }

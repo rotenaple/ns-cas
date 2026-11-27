@@ -17,6 +17,7 @@ import (
 type Report struct {
 	Token             string    `json:"token"`
 	ApplianceID       string    `json:"appliance_id"`
+	InstanceID        string    `json:"instance_id,omitempty"`
 	PriorityClass     string    `json:"priority_class"`
 	NextPriorityClass string    `json:"next_priority_class,omitempty"`
 	Backlog           int       `json:"backlog,omitempty"` // pending requests for the next acquire (combined flow)
@@ -35,8 +36,18 @@ type Report struct {
 // AcquireRequest is the payload of POST /acquire.
 type AcquireRequest struct {
 	ApplianceID   string `json:"appliance_id"`
+	InstanceID    string `json:"instance_id,omitempty"`
 	PriorityClass string `json:"priority_class"`
 	Backlog       int    `json:"backlog,omitempty"` // pending requests behind this one
+}
+
+// clientKey scopes active tickets and queue entries to an individual instance
+// when InstanceID is provided, while keeping ApplianceID for telemetry/filtering.
+func clientKey(applianceID, instanceID string) string {
+	if instanceID == "" {
+		return applianceID
+	}
+	return applianceID + ":" + instanceID
 }
 
 // Engine coordinates shared state, the priority queue, and analytics DB.
@@ -96,6 +107,15 @@ func (e *Engine) recordWindow(entry db.WindowEntry) {
 	go e.DB.WriteWindow(entry)
 }
 
+// recordReportLog persists a completed report unless it was an abandoned
+// request, which has no trustworthy NS headers to record.
+func (e *Engine) recordReportLog(res reportResult) {
+	if res.skipLog {
+		return
+	}
+	e.recordLog(res.logEntry)
+}
+
 func (e *Engine) recordAnomaly(eventType, applianceID, token, detail string) {
 	if e.DB == nil {
 		return
@@ -118,13 +138,15 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 	e.State.Lock()
 	defer e.State.Unlock()
 
-	// Reject if appliance already has an active ticket.
-	if _, exists := e.State.ActiveTickets[req.ApplianceID]; exists {
+	key := clientKey(req.ApplianceID, req.InstanceID)
+
+	// Reject if this client instance already has an active ticket.
+	if _, exists := e.State.ActiveTickets[key]; exists {
 		return "", nil, 409
 	}
 
-	// Also reject if appliance is already in the wait queue (duplicate long-poll).
-	if e.Queue.HasAppliance(req.ApplianceID) {
+	// Also reject if this client instance is already in the wait queue (duplicate long-poll).
+	if e.Queue.HasAppliance(key) {
 		return "", nil, 409
 	}
 
@@ -140,8 +162,11 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 		demandClass = state.PriorityMedium
 	}
 	e.State.DemandSum[demandClass] += 1 + req.Backlog
+	// Fairness demand is per appliance and ignores backlog: one acquire call is
+	// one future ticket, and backlog is already reflected in class demand.
+	e.State.NoteApplianceDemand(req.ApplianceID)
 
-	if e.State.CanDispatch() {
+	if e.State.CanDispatch() && e.State.CanGrantAppliance(req.ApplianceID) {
 		// Immediate grant.
 		tok := uuid.New().String()
 		ticket := &state.ActiveTicket{
@@ -151,10 +176,11 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 		}
 		e.State.InFlight++
 		e.State.DeductSustained()
-		ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight
-		e.State.ActiveTickets[req.ApplianceID] = ticket
-		log.Printf("[acquire] immediate grant appliance=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
-			req.ApplianceID, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
+		e.State.NoteApplianceGrant(req.ApplianceID)
+		ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight - e.State.LostQuotaSlots
+		e.State.ActiveTickets[key] = ticket
+		log.Printf("[acquire] immediate grant appliance=%s instance=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
+			req.ApplianceID, req.InstanceID, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
 		e.Notifier.Notify()
 		return tok, nil, 0
 	}
@@ -167,6 +193,7 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 	// Enqueue long-poll waiter.
 	ch = make(chan bool, 1)
 	e.Queue.Enqueue(&queue.Item{
+		Key:           key,
 		ApplianceID:   req.ApplianceID,
 		PriorityClass: req.PriorityClass,
 		BasePriority:  bp,
@@ -174,7 +201,7 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 		Backlog:       req.Backlog,
 		ResponseChan:  ch,
 	})
-	log.Printf("[acquire] queued appliance=%s priority=%s queue_depth=%d", req.ApplianceID, req.PriorityClass, e.Queue.Len())
+	log.Printf("[acquire] queued appliance=%s instance=%s priority=%s queue_depth=%d", req.ApplianceID, req.InstanceID, req.PriorityClass, e.Queue.Len())
 	e.Notifier.Notify()
 	return "", ch, 0
 }
@@ -182,6 +209,10 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 // GrantFromQueue grants a ticket to the item retrieved from the queue.
 // Returns the issued token.
 func (e *Engine) GrantFromQueue(item *queue.Item) string {
+	key := item.Key
+	if key == "" {
+		key = item.ApplianceID
+	}
 	tok := uuid.New().String()
 	ticket := &state.ActiveTicket{
 		Token:       tok,
@@ -190,17 +221,18 @@ func (e *Engine) GrantFromQueue(item *queue.Item) string {
 	}
 	e.State.InFlight++
 	e.State.DeductSustained()
-	ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight
-	e.State.ActiveTickets[item.ApplianceID] = ticket
-	log.Printf("[dispatch] grant appliance=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
-		item.ApplianceID, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
+	e.State.NoteApplianceGrant(item.ApplianceID)
+	ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight - e.State.LostQuotaSlots
+	e.State.ActiveTickets[key] = ticket
+	log.Printf("[dispatch] grant appliance=%s key=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
+		item.ApplianceID, key, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
 	return tok
 }
 
-// RemoveFromQueue removes an appliance from the wait queue (long-poll timed out).
-func (e *Engine) RemoveFromQueue(applianceID string) {
+// RemoveFromQueue removes a client key from the wait queue (long-poll timed out).
+func (e *Engine) RemoveFromQueue(key string) {
 	e.State.Lock()
-	e.Queue.Remove(applianceID)
+	e.Queue.Remove(key)
 	e.State.Unlock()
 }
 
@@ -209,6 +241,7 @@ func (e *Engine) RemoveFromQueue(applianceID string) {
 type reportResult struct {
 	ok         bool
 	isLockdown bool
+	skipLog    bool // abandoned request: no NS headers, do not persist a log row
 	logEntry   db.LogEntry
 }
 
@@ -216,10 +249,24 @@ type reportResult struct {
 // If ok=false, the token was unmatched and the lock has been released.
 // If ok=true, the lock is still held and the caller must unlock.
 func (e *Engine) processReportUnderLock(r Report) reportResult {
-	ticket, ok := e.State.ActiveTickets[r.ApplianceID]
+	key := clientKey(r.ApplianceID, r.InstanceID)
+	ticket, ok := e.State.ActiveTickets[key]
 	if !ok || ticket.Token != r.Token {
+		// A report for a token the reaper already reclaimed is the expected
+		// abandon path when NationStates hangs and the client moves on. Count it
+		// as such instead of writing an unmatched-token anomaly, so a few hung
+		// requests do not look like a broken client.
+		expectedAbandon := e.State.ConsumeExpiredToken(r.Token, time.Now())
+		if expectedAbandon {
+			e.State.AbandonedReports++
+		}
 		e.State.Unlock()
-		log.Printf("[report] anomaly: unmatched token appliance=%s token=%s", r.ApplianceID, r.Token)
+		if expectedAbandon {
+			log.Printf("[report] late report after ticket expiry (expected abandon) appliance=%s instance=%s token=%s",
+				r.ApplianceID, r.InstanceID, r.Token)
+			return reportResult{ok: false}
+		}
+		log.Printf("[report] anomaly: unmatched token appliance=%s instance=%s token=%s", r.ApplianceID, r.InstanceID, r.Token)
 		e.recordAnomaly("unmatched_token", r.ApplianceID, r.Token,
 			fmt.Sprintf("known_token=%v", func() string {
 				if ticket != nil {
@@ -230,8 +277,25 @@ func (e *Engine) processReportUnderLock(r Report) reportResult {
 		return reportResult{ok: false}
 	}
 
-	delete(e.State.ActiveTickets, r.ApplianceID)
+	delete(e.State.ActiveTickets, key)
 	e.State.InFlight--
+
+	// status_code=0 means the client abandoned a hung NS request. There are no
+	// rate-limit headers, so folding the negative placeholders into quota state
+	// or counting this as a completed window report would corrupt accounting.
+	// Release the slot and record the abandon, but leave the budget untouched.
+	if r.StatusCode == 0 {
+		e.State.AbandonedRequests++
+		// The hung call may already have spent a slot at NationStates even
+		// though no headers came back. Keep the slot consumed rather than
+		// returning it to the budget.
+		e.State.LostQuotaSlots++
+		log.Printf("[report] abandoned request appliance=%s instance=%s token=%s (status_code=0, lost_slot=true)",
+			r.ApplianceID, r.InstanceID, r.Token)
+		// No api_logs row: it would carry sentinel negative quota values and
+		// distort the dashboard's external-usage and latency series.
+		return reportResult{ok: true, skipLog: true}
+	}
 
 	if r.NSRateLimit > 0 {
 		e.State.BucketLimit = r.NSRateLimit
@@ -298,6 +362,7 @@ func (e *Engine) headersFrom(r Report) state.Headers {
 		ResetSec:  r.NSReset,
 	}
 }
+
 // ---- dispatchLoop ----
 
 // dispatchLoop drains the priority queue whenever state changes are signalled.
@@ -309,7 +374,12 @@ func (e *Engine) dispatchLoop() {
 	for range e.notifyChan {
 		e.State.Lock()
 		for e.State.CanDispatch() && e.Queue.Len() > 0 {
-			item := e.Queue.PopBest()
+			item := e.popBestGrantable()
+			if item == nil {
+				// Every waiting appliance is at its fair-share cap. Leave the
+				// queue intact; the next window reset releases it.
+				break
+			}
 
 			if e.State.HasClassQuota(item.PriorityClass) {
 				e.State.DeductClassQuota(item.PriorityClass)
@@ -322,21 +392,49 @@ func (e *Engine) dispatchLoop() {
 				break
 			}
 
+			itemKey := item.Key
+			if itemKey == "" {
+				itemKey = item.ApplianceID
+			}
 			tok := e.GrantFromQueue(item)
 			select {
 			case item.ResponseChan <- true:
 				e.State.Unlock()
-				e.storeQueueToken(item.ApplianceID, tok)
+				e.storeQueueToken(itemKey, tok)
 				e.State.Lock()
 			default:
 				// Handler already gone (timed out); reclaim slot.
-				delete(e.State.ActiveTickets, item.ApplianceID)
+				delete(e.State.ActiveTickets, itemKey)
 				e.State.InFlight--
+				e.State.RevokeApplianceGrant(item.ApplianceID)
 			}
 		}
 		e.State.Unlock()
 		e.Notifier.Notify()
 	}
+}
+
+// popBestGrantable removes and returns the highest-priority queued item whose
+// appliance still has fair-share capacity. Higher-priority items that are over
+// their cap are held back and re-enqueued, so a bursty appliance cannot sit on
+// top of the queue and block everyone else.
+// The caller must hold the state lock.
+func (e *Engine) popBestGrantable() *queue.Item {
+	var skipped []*queue.Item
+	for e.Queue.Len() > 0 {
+		item := e.Queue.PopBest()
+		if e.State.CanGrantAppliance(item.ApplianceID) {
+			for _, held := range skipped {
+				e.Queue.Enqueue(held)
+			}
+			return item
+		}
+		skipped = append(skipped, item)
+	}
+	for _, held := range skipped {
+		e.Queue.Enqueue(held)
+	}
+	return nil
 }
 
 // queueTokens maps applianceID → token for items granted by the dispatch loop.
@@ -376,7 +474,7 @@ func (e *Engine) HandleReport(r Report) {
 		return
 	}
 	e.State.Unlock()
-	e.recordLog(res.logEntry)
+	e.recordReportLog(res)
 	e.notify()
 	e.Notifier.Notify()
 }
@@ -396,7 +494,7 @@ func (e *Engine) TryReportAndAcquire(r Report) (token string, ch chan bool, code
 	}
 	if res.isLockdown {
 		e.State.Unlock()
-		e.recordLog(res.logEntry)
+		e.recordReportLog(res)
 		e.notify()
 		e.Notifier.Notify()
 		return "", nil, 429
@@ -408,9 +506,12 @@ func (e *Engine) TryReportAndAcquire(r Report) (token string, ch chan bool, code
 		nextClass = state.PriorityMedium
 	}
 	e.State.DemandSum[nextClass] += 1 + r.Backlog
+	e.State.NoteApplianceDemand(r.ApplianceID)
+
+	key := clientKey(r.ApplianceID, r.InstanceID)
 
 	// Acquire logic — lock still held, active ticket already freed by report.
-	if e.State.CanDispatch() {
+	if e.State.CanDispatch() && e.State.CanGrantAppliance(r.ApplianceID) {
 		tok := uuid.New().String()
 		ticket := &state.ActiveTicket{
 			Token:       tok,
@@ -419,12 +520,13 @@ func (e *Engine) TryReportAndAcquire(r Report) (token string, ch chan bool, code
 		}
 		e.State.InFlight++
 		e.State.DeductSustained()
-		ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight
-		e.State.ActiveTickets[r.ApplianceID] = ticket
-		log.Printf("[acquire] immediate grant (combined) appliance=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
-			r.ApplianceID, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
+		e.State.NoteApplianceGrant(r.ApplianceID)
+		ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight - e.State.LostQuotaSlots
+		e.State.ActiveTickets[key] = ticket
+		log.Printf("[acquire] immediate grant (combined) appliance=%s instance=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
+			r.ApplianceID, r.InstanceID, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
 		e.State.Unlock()
-		e.recordLog(res.logEntry)
+		e.recordReportLog(res)
 		e.notify()
 		e.Notifier.Notify()
 		return tok, nil, 0
@@ -432,7 +534,7 @@ func (e *Engine) TryReportAndAcquire(r Report) (token string, ch chan bool, code
 
 	if e.Queue.Len() >= e.MaxQueue {
 		e.State.Unlock()
-		e.recordLog(res.logEntry)
+		e.recordReportLog(res)
 		e.notify()
 		e.Notifier.Notify()
 		return "", nil, 503
@@ -444,6 +546,7 @@ func (e *Engine) TryReportAndAcquire(r Report) (token string, ch chan bool, code
 	}
 	ch = make(chan bool, 1)
 	e.Queue.Enqueue(&queue.Item{
+		Key:           key,
 		ApplianceID:   r.ApplianceID,
 		PriorityClass: r.NextPriorityClass,
 		BasePriority:  bp,
@@ -451,10 +554,10 @@ func (e *Engine) TryReportAndAcquire(r Report) (token string, ch chan bool, code
 		Backlog:       r.Backlog,
 		ResponseChan:  ch,
 	})
-	log.Printf("[acquire] queued (combined) appliance=%s priority=%s queue_depth=%d",
-		r.ApplianceID, r.NextPriorityClass, e.Queue.Len())
+	log.Printf("[acquire] queued (combined) appliance=%s instance=%s priority=%s queue_depth=%d",
+		r.ApplianceID, r.InstanceID, r.NextPriorityClass, e.Queue.Len())
 	e.State.Unlock()
-	e.recordLog(res.logEntry)
+	e.recordReportLog(res)
 	e.notify()
 	e.Notifier.Notify()
 	return "", ch, 0
@@ -494,7 +597,10 @@ func buildEntry(r Report, ticket state.ActiveTicket, impliedLegacy int) db.LogEn
 // the disagreement is recorded rather than guessed at.
 // Called with state.Lock held.
 func (e *Engine) observeQuota(r Report) {
-	casRemaining := e.State.LocalRemaining
+	casRemaining := e.State.LocalRemaining - e.State.LostQuotaSlots
+	if casRemaining < 0 {
+		casRemaining = 0
+	}
 
 	e.State.NoteHeaders(e.headersFrom(r), r.APIRecvAt)
 
@@ -526,21 +632,25 @@ func (e *Engine) ticketReaper() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		e.State.Lock()
-		now := time.Now()
-		for applianceID, ticket := range e.State.ActiveTickets {
-			if now.Sub(ticket.IssuedAt) > state.TicketExpiryThreshold {
-				log.Printf("[reaper] expired ticket appliance=%s token=%s age=%s",
-					applianceID, ticket.Token, now.Sub(ticket.IssuedAt))
-				snapTicket := *ticket
-				e.recordAnomaly("ticket_expired", snapTicket.ApplianceID, snapTicket.Token,
-					fmt.Sprintf("age_ms=%d", now.Sub(snapTicket.IssuedAt).Milliseconds()))
-				delete(e.State.ActiveTickets, applianceID)
-				e.State.InFlight--
-			}
-		}
-		e.State.Unlock()
-		e.notify()
-		e.Notifier.Notify()
+		e.reapTickets(time.Now())
 	}
+}
+
+// reapTickets reclaims tickets older than the configured TTL and notifies the
+// dispatcher. Extracted from the ticker loop so tests can drive a specific
+// clock without waiting on wall time.
+func (e *Engine) reapTickets(now time.Time) int {
+	e.State.Lock()
+	expired := e.State.ExpireTickets(now)
+	for _, ticket := range expired {
+		// Expected path: the NS call hung, the client gave up, and the slot is
+		// being returned. This is logged but deliberately not recorded as an
+		// anomaly.
+		log.Printf("[reaper] reclaimed ticket appliance=%s token=%s age=%s (expected abandon)",
+			ticket.ApplianceID, ticket.Token, now.Sub(ticket.IssuedAt))
+	}
+	e.State.Unlock()
+	e.notify()
+	e.Notifier.Notify()
+	return len(expired)
 }

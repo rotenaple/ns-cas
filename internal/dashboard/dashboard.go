@@ -51,6 +51,7 @@ type liveStateJSON struct {
 	InFlight           int    `json:"inFlight"`
 	Available          int    `json:"available"`
 	QueueDepth         int    `json:"queueDepth"`
+	LostQuotaSlots     int    `json:"lostQuotaSlots"`
 	LockdownActive     bool   `json:"lockdownActive"`
 	LockdownDisplay    string `json:"lockdownDisplay"`
 	WindowDisplay      string `json:"windowDisplay"`
@@ -79,10 +80,7 @@ func (h *dashHandler) buildLiveState() liveStateJSON {
 	h.state.Lock()
 	defer h.state.Unlock()
 
-	avail := h.state.LocalRemaining - h.state.InFlight
-	if avail < 0 {
-		avail = 0
-	}
+	avail := h.state.Available()
 
 	windowDisplay := ""
 	windowAccuracy := ""
@@ -121,6 +119,7 @@ func (h *dashHandler) buildLiveState() liveStateJSON {
 		InFlight:           h.state.InFlight,
 		Available:          avail,
 		QueueDepth:         h.eng.Queue.Len(),
+		LostQuotaSlots:     h.state.LostQuotaSlots,
 		LockdownActive:     h.state.LockdownActive,
 		LockdownDisplay:    lockdownDisplay,
 		WindowDisplay:      windowDisplay,

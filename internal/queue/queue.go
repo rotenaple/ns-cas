@@ -11,13 +11,21 @@ import (
 
 // Item is a waiting long-poll request.
 type Item struct {
+	Key           string
 	ApplianceID   string
 	PriorityClass string
 	BasePriority  float64
 	QueuedAt      time.Time
-	Backlog       int  // pending requests behind this one; used for demand tracking
+	Backlog       int // pending requests behind this one; used for demand tracking
 	// ResponseChan receives true when a slot opens, false on shutdown/timeout.
 	ResponseChan chan bool
+}
+
+func (it *Item) effectiveKey() string {
+	if it.Key != "" {
+		return it.Key
+	}
+	return it.ApplianceID
 }
 
 // Queue is an ordered list of waiting items.
@@ -50,11 +58,11 @@ func (q *Queue) PopBest() *Item {
 	return best
 }
 
-// Remove removes the item for the given appliance (used when a long-poll times out
+// Remove removes the item for the given client key (used when a long-poll times out
 // before being granted a ticket). Returns true if found and removed.
-func (q *Queue) Remove(applianceID string) bool {
+func (q *Queue) Remove(key string) bool {
 	for i, it := range q.items {
-		if it.ApplianceID == applianceID {
+		if it.effectiveKey() == key {
 			q.items = append(q.items[:i], q.items[i+1:]...)
 			return true
 		}
@@ -62,10 +70,10 @@ func (q *Queue) Remove(applianceID string) bool {
 	return false
 }
 
-// HasAppliance reports whether applianceID already has an item in the queue.
-func (q *Queue) HasAppliance(applianceID string) bool {
+// HasAppliance reports whether key already has an item in the queue.
+func (q *Queue) HasAppliance(key string) bool {
 	for _, it := range q.items {
-		if it.ApplianceID == applianceID {
+		if it.effectiveKey() == key {
 			return true
 		}
 	}

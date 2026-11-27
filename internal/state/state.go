@@ -11,8 +11,27 @@ import (
 	"time"
 )
 
-// TicketExpiryThreshold is how long a ticket lives before the reaper reclaims it.
-const TicketExpiryThreshold = 10 * time.Second
+// DefaultTicketTTLSec is how long a ticket lives before the reaper reclaims
+// it. The short default is intentional: NationStates occasionally hangs a
+// request, and the client is expected to abandon that request, accept the lost
+// quota, and move on. Reclaiming the slot promptly lets the system continue.
+const DefaultTicketTTLSec = 10
+
+// DefaultApplianceMaxFraction is the per-appliance share of BucketLimit used
+// when more than one appliance has shown demand recently.
+const DefaultApplianceMaxFraction = 0.7
+
+// DefaultApplianceActiveWindowMult is how many policy windows an appliance's
+// last demand keeps it counted as active for fairness. Two windows covers the
+// 15-60 s gaps between an intermittent peer's requests, so the bursty peer
+// stays capped instead of regaining the whole bucket during a quiet gap.
+const DefaultApplianceActiveWindowMult = 2
+
+// expiredTokenRetention is how long a reclaimed token is remembered so a late
+// report can be classified as an expected abandon rather than an anomaly. It
+// is longer than the client's 30 s HTTP timeout, so even a very late report is
+// recognised.
+const expiredTokenRetention = 5 * time.Minute
 
 // PriorityClass labels used by clients.
 const (
@@ -59,18 +78,42 @@ type Config struct {
 	SustainedWindowSec int // initial sustained window length, in seconds
 	SustainedMinLimit  int // floor the sustained allowance is cut down to by penalties
 	SustainedMaxLimit  int // ceiling the sustained allowance climbs back to
+
+	// TicketTTLSec is how long a dispatched ticket stays valid before the
+	// reaper reclaims it. The default is deliberately short: a hung NS request
+	// should be abandoned by the client, not hold a slot indefinitely.
+	TicketTTLSec int
+
+	// ApplianceMaxFraction caps one appliance's grants per window to this
+	// fraction of BucketLimit while at least one other appliance has shown
+	// demand recently. A value >= 1 disables the proportional cap.
+	ApplianceMaxFraction float64
+
+	// ApplianceMaxPerWindow is an absolute per-appliance grant ceiling per
+	// window. Zero disables it; it is applied in addition to the fraction cap.
+	ApplianceMaxPerWindow int
+
+	// ApplianceActiveWindowMult is how many policy windows a recent demand
+	// timestamp keeps an appliance in the active set for fairness. Values <=0
+	// use the default. This trades throughput for headroom: the peer remains
+	// counted for up to mult × PolicyWindow seconds after its last request.
+	ApplianceActiveWindowMult int
 }
 
 // DefaultConfig returns the built-in limits, used when the environment does not
 // override them.
 func DefaultConfig() Config {
 	return Config{
-		BucketLimit:        50,
-		PolicyWindowSec:    30,
-		SustainedLimit:     300,
-		SustainedWindowSec: 900,
-		SustainedMinLimit:  25,
-		SustainedMaxLimit:  1200,
+		BucketLimit:               50,
+		PolicyWindowSec:           30,
+		SustainedLimit:            300,
+		SustainedWindowSec:        900,
+		SustainedMinLimit:         25,
+		SustainedMaxLimit:         1200,
+		TicketTTLSec:              DefaultTicketTTLSec,
+		ApplianceMaxFraction:      DefaultApplianceMaxFraction,
+		ApplianceMaxPerWindow:     0,
+		ApplianceActiveWindowMult: DefaultApplianceActiveWindowMult,
 	}
 }
 
@@ -123,6 +166,13 @@ type State struct {
 	BucketLimit    int // ratelimit-limit
 	LocalRemaining int // ratelimit-remaining
 	InFlight       int // Tickets granted but not yet reported
+
+	// LostQuotaSlots are slots consumed by abandoned or reaped tickets since
+	// the last authoritative NS header. There are no response headers for those
+	// requests, but the call may still have spent quota at NationStates, so the
+	// slot is treated as spent rather than returned. The counter is cleared when
+	// fresh headers re-anchor the view or a new window starts.
+	LostQuotaSlots int
 
 	// PolicyWindowSec is the w= component of ratelimit-policy: how long a
 	// reported ratelimit-remaining stays trustworthy. It is not a budget period.
@@ -186,6 +236,27 @@ type State struct {
 	ClassRemaining  map[string]int
 	SharedAllocated int
 	SharedRemaining int
+
+	// Per-appliance fairness, reset at each window boundary. Demand records
+	// every appliance that asked for a slot in the current window; Grants is
+	// how many tickets each appliance actually received. LastDemand survives
+	// the boundary for the configured active-demand horizon (default two policy
+	// windows), so an appliance that was active a moment ago is still counted as
+	// demand and a bursty peer cannot drain the new bucket before that appliance
+	// gets its first request in. See ApplianceGrantCap.
+	ApplianceDemand     map[string]int
+	ApplianceGrants     map[string]int
+	ApplianceLastDemand map[string]time.Time
+
+	// ExpiredTokens remembers recently reaped ticket tokens so a late report
+	// can be treated as the expected abandon path rather than an anomaly.
+	// ExpiredTickets counts reaped tickets; AbandonedReports counts late reports
+	// for those tickets; AbandonedRequests counts live reports with
+	// status_code=0, where the client abandoned a hung NS request.
+	ExpiredTokens     map[string]time.Time
+	ExpiredTickets    int
+	AbandonedReports  int
+	AbandonedRequests int
 }
 
 // New returns a freshly bootstrapped State. Only one bootstrap request is
@@ -215,20 +286,39 @@ func New(cfg Config) *State {
 	if cfg.SustainedLimit > cfg.SustainedMaxLimit {
 		cfg.SustainedLimit = cfg.SustainedMaxLimit
 	}
+	if cfg.TicketTTLSec <= 0 {
+		cfg.TicketTTLSec = DefaultTicketTTLSec
+	}
+	if math.IsNaN(cfg.ApplianceMaxFraction) || cfg.ApplianceMaxFraction <= 0 {
+		cfg.ApplianceMaxFraction = DefaultApplianceMaxFraction
+	}
+	if cfg.ApplianceMaxFraction > 1 {
+		cfg.ApplianceMaxFraction = 1
+	}
+	if cfg.ApplianceMaxPerWindow < 0 {
+		cfg.ApplianceMaxPerWindow = 0
+	}
+	if cfg.ApplianceActiveWindowMult <= 0 {
+		cfg.ApplianceActiveWindowMult = DefaultApplianceActiveWindowMult
+	}
 
 	return &State{
 		cfg: cfg,
 
-		BucketLimit:        cfg.BucketLimit,
-		LocalRemaining:     1, // Conservative: allow exactly one cold-start request
-		WindowMinRemaining: cfg.BucketLimit,
-		Calibrated:         false,
-		ActiveTickets:   make(map[string]*ActiveTicket),
-		DemandSum:       make(map[string]int),
-		ClassAllocated:  make(map[string]int),
-		ClassRemaining:  make(map[string]int),
-		SharedAllocated: cfg.BucketLimit,
-		SharedRemaining: cfg.BucketLimit,
+		BucketLimit:         cfg.BucketLimit,
+		LocalRemaining:      1, // Conservative: allow exactly one cold-start request
+		WindowMinRemaining:  cfg.BucketLimit,
+		Calibrated:          false,
+		ActiveTickets:       make(map[string]*ActiveTicket),
+		DemandSum:           make(map[string]int),
+		ClassAllocated:      make(map[string]int),
+		ClassRemaining:      make(map[string]int),
+		SharedAllocated:     cfg.BucketLimit,
+		SharedRemaining:     cfg.BucketLimit,
+		ApplianceDemand:     make(map[string]int),
+		ApplianceGrants:     make(map[string]int),
+		ApplianceLastDemand: make(map[string]time.Time),
+		ExpiredTokens:       make(map[string]time.Time),
 
 		PolicyWindowSec:    cfg.PolicyWindowSec,
 		SustainedWindowSec: cfg.SustainedWindowSec,
@@ -287,6 +377,10 @@ func (s *State) NoteHeaders(h Headers, at time.Time) (openedWindow bool) {
 		if !outOfOrder {
 			opened = !s.WindowActive || wasStale || remaining > s.LocalRemaining
 			s.LocalRemaining = remaining
+			// Fresh headers are authoritative: they already include whatever
+			// NationStates actually consumed, so provisional lost-slot
+			// deductions are no longer needed.
+			s.LostQuotaSlots = 0
 		}
 
 		if opened {
@@ -302,6 +396,7 @@ func (s *State) NoteHeaders(h Headers, at time.Time) (openedWindow bool) {
 			s.WindowMinRemaining = s.BucketLimit
 			s.WindowAccountedExternal = 0
 			s.windowOpened = true
+			s.resetApplianceWindow()
 		}
 	}
 
@@ -353,7 +448,9 @@ func (s *State) refreshRemaining(now time.Time) bool {
 	s.WindowReports = 0
 	s.WindowMinRemaining = s.BucketLimit
 	s.WindowAccountedExternal = 0
+	s.LostQuotaSlots = 0
 	s.ResetClassBudgets()
+	s.resetApplianceWindow()
 	s.windowOpened = true
 	return true
 }
@@ -393,6 +490,23 @@ func (s *State) ConsumeWindowOpened() bool {
 	return opened
 }
 
+// Available reports how many slots can still be dispatched without overrunning
+// the reported remaining. LostQuotaSlots are subtracted once the state has been
+// calibrated: they represent abandoned calls that may already have spent quota
+// at NationStates. Before calibration the single conservative bootstrap probe is
+// exempt, otherwise one abandoned probe could wedge cold start forever.
+// The caller must hold the lock.
+func (s *State) Available() int {
+	n := s.LocalRemaining - s.InFlight
+	if s.Calibrated {
+		n -= s.LostQuotaSlots
+	}
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
 // CanDispatch reports whether a new ticket may be issued right now.
 // The caller must hold the lock.
 func (s *State) CanDispatch() bool {
@@ -420,7 +534,7 @@ func (s *State) CanDispatch() bool {
 		return false
 	}
 
-	return (s.LocalRemaining - s.InFlight) > 0
+	return s.Available() > 0
 }
 
 // DeductSustained consumes one unit of the sustained budget. Callers must have
@@ -561,4 +675,181 @@ func (s *State) HasSharedQuota() bool {
 // The caller must hold the lock and must have confirmed HasSharedQuota first.
 func (s *State) DeductShared() {
 	s.SharedRemaining--
+}
+
+// resetApplianceWindow clears the per-window fairness counters. Recent demand
+// timestamps are kept for the configured active-demand horizon so the next
+// window starts with the same set of active appliances; otherwise a bursty
+// appliance could spend the whole new bucket before a slower peer's first
+// request registers demand.
+// The caller must hold the lock.
+func (s *State) resetApplianceWindow() {
+	s.ApplianceDemand = make(map[string]int)
+	s.ApplianceGrants = make(map[string]int)
+
+	horizon := time.Now().Add(-s.applianceActiveWindowLocked())
+	for id, last := range s.ApplianceLastDemand {
+		if last.Before(horizon) {
+			delete(s.ApplianceLastDemand, id)
+		}
+	}
+}
+
+// NoteApplianceDemand records that applianceID asked for a slot in the current
+// window. It is called once per acquire attempt, including attempts that end up
+// queued. The caller must hold the lock.
+func (s *State) NoteApplianceDemand(applianceID string) {
+	if applianceID == "" {
+		return
+	}
+	s.ApplianceDemand[applianceID]++
+	s.ApplianceLastDemand[applianceID] = time.Now()
+
+	// Keep the activity map bounded on long-running deployments with changing
+	// appliance IDs. The active-window count already ignores stale entries.
+	if len(s.ApplianceLastDemand) > 64 {
+		horizon := time.Now().Add(-s.applianceActiveWindowLocked())
+		for id, last := range s.ApplianceLastDemand {
+			if last.Before(horizon) {
+				delete(s.ApplianceLastDemand, id)
+			}
+		}
+	}
+}
+
+// NoteApplianceGrant records one ticket issued to applianceID in the current
+// window. The caller must hold the lock.
+func (s *State) NoteApplianceGrant(applianceID string) {
+	if applianceID == "" {
+		return
+	}
+	s.ApplianceGrants[applianceID]++
+}
+
+// RevokeApplianceGrant returns a grant that was issued but immediately
+// invalidated because the waiting handler had already gone away.
+// The caller must hold the lock.
+func (s *State) RevokeApplianceGrant(applianceID string) {
+	if s.ApplianceGrants[applianceID] > 0 {
+		s.ApplianceGrants[applianceID]--
+	}
+}
+
+// ApplianceGrantCap returns the maximum number of tickets one appliance may
+// receive in the current window, or 0 when no per-appliance cap applies.
+//
+// The proportional cap only engages while at least two appliances have shown
+// demand within the configured active-demand horizon (default two policy
+// windows). A lone appliance can therefore use the whole bucket, and a
+// single-appliance deployment sees no throughput reduction. Recent rather than
+// current-window-only demand is used so a bursty appliance cannot drain a fresh
+// bucket in the gap before a slower peer's first request arrives. When several
+// appliances are active, each is limited to
+// floor(BucketLimit × ApplianceMaxFraction), with a floor of one slot so a tiny
+// bucket cannot starve everyone.
+//
+// ApplianceMaxPerWindow, when non-zero, is an absolute ceiling applied
+// regardless of how many appliances have demand.
+// The caller must hold the lock.
+func (s *State) ApplianceGrantCap() int {
+	cap := 0
+	if s.activeApplianceCountLocked() > 1 && s.cfg.ApplianceMaxFraction < 1 {
+		cap = int(math.Floor(float64(s.BucketLimit) * s.cfg.ApplianceMaxFraction))
+		if cap < 1 {
+			cap = 1
+		}
+	}
+	if s.cfg.ApplianceMaxPerWindow > 0 &&
+		(cap == 0 || s.cfg.ApplianceMaxPerWindow < cap) {
+		cap = s.cfg.ApplianceMaxPerWindow
+	}
+	return cap
+}
+
+// activeApplianceCountLocked counts appliances that have asked for a slot
+// within the configured active-demand horizon (default two policy windows).
+// The caller must hold the lock.
+func (s *State) activeApplianceCountLocked() int {
+	now := time.Now()
+	horizon := now.Add(-s.applianceActiveWindowLocked())
+	n := 0
+	for _, last := range s.ApplianceLastDemand {
+		if !last.Before(horizon) {
+			n++
+		}
+	}
+	return n
+}
+
+// applianceActiveWindowLocked is the fairness activity horizon. The default of
+// two policy windows (60 s at the 30 s NS window) covers the 15-60 s gaps
+// between an intermittent appliance's requests.
+// The caller must hold the lock.
+func (s *State) applianceActiveWindowLocked() time.Duration {
+	mult := s.cfg.ApplianceActiveWindowMult
+	if mult < 1 {
+		mult = DefaultApplianceActiveWindowMult
+	}
+	return time.Duration(mult) * time.Duration(s.PolicyWindow()) * time.Second
+}
+
+// CanGrantAppliance reports whether applianceID may receive another ticket in
+// the current window.
+// The caller must hold the lock.
+func (s *State) CanGrantAppliance(applianceID string) bool {
+	cap := s.ApplianceGrantCap()
+	return cap == 0 || s.ApplianceGrants[applianceID] < cap
+}
+
+// TicketTTL returns the configured reaper threshold. The config is immutable
+// after New, so this is safe to read without the state lock.
+func (s *State) TicketTTL() time.Duration {
+	sec := s.cfg.TicketTTLSec
+	if sec <= 0 {
+		sec = DefaultTicketTTLSec
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// ExpireTickets removes tickets older than the configured TTL and returns them
+// so the caller can log/record the abandon path. Expired tokens are remembered
+// briefly to classify a later report as expected rather than anomalous.
+// The caller must hold the lock.
+func (s *State) ExpireTickets(now time.Time) []ActiveTicket {
+	ttl := s.TicketTTL()
+
+	for tok, at := range s.ExpiredTokens {
+		if now.Sub(at) > expiredTokenRetention {
+			delete(s.ExpiredTokens, tok)
+		}
+	}
+
+	var expired []ActiveTicket
+	for key, ticket := range s.ActiveTickets {
+		if now.Sub(ticket.IssuedAt) > ttl {
+			expired = append(expired, *ticket)
+			delete(s.ActiveTickets, key)
+			s.InFlight--
+			// The hung call may already have spent a slot at NationStates, so
+			// keep it consumed locally until fresh headers re-anchor the view.
+			s.LostQuotaSlots++
+			s.ExpiredTickets++
+			if ticket.Token != "" {
+				s.ExpiredTokens[ticket.Token] = now
+			}
+		}
+	}
+	return expired
+}
+
+// ConsumeExpiredToken reports whether token belongs to a ticket the reaper
+// recently reclaimed, removing the tombstone. It is how a late report is
+// recognised as the expected abandon path. The caller must hold the lock.
+func (s *State) ConsumeExpiredToken(token string, now time.Time) bool {
+	at, ok := s.ExpiredTokens[token]
+	if !ok {
+		return false
+	}
+	delete(s.ExpiredTokens, token)
+	return now.Sub(at) <= expiredTokenRetention
 }

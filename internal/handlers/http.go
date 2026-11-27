@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"sort"
 	"time"
 )
 
@@ -50,6 +51,8 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	key := clientKey(req.ApplianceID, req.InstanceID)
+
 	// Long-poll: wait up to 30 s for a slot.
 	const pollTimeout = 30 * time.Second
 	timer := time.NewTimer(pollTimeout)
@@ -58,12 +61,12 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 	select {
 	case granted, ok := <-ch:
 		if !ok || !granted {
-			e.RemoveFromQueue(req.ApplianceID)
+			e.RemoveFromQueue(key)
 			http.Error(w, `{"error":"no slot available"}`, http.StatusServiceUnavailable)
 			return
 		}
 		// Retrieve token stored by dispatch loop.
-		tok, found := e.ConsumeQueueToken(req.ApplianceID)
+		tok, found := e.ConsumeQueueToken(key)
 		if !found {
 			// Race: dispatch loop stored nothing (should not happen).
 			log.Printf("[acquire] token missing after grant appliance=%s", req.ApplianceID)
@@ -73,11 +76,11 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"action": "PROCEED", "token": tok})
 
 	case <-timer.C:
-		e.RemoveFromQueue(req.ApplianceID)
+		e.RemoveFromQueue(key)
 		http.Error(w, `{"error":"timeout waiting for slot"}`, http.StatusServiceUnavailable)
 
 	case <-r.Context().Done():
-		e.RemoveFromQueue(req.ApplianceID)
+		e.RemoveFromQueue(key)
 		// Client disconnected; nothing to send.
 	}
 }
@@ -142,6 +145,8 @@ func (e *Engine) handleReportAndAcquire(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	key := clientKey(rep.ApplianceID, rep.InstanceID)
+
 	// Long-poll for the queued acquire.
 	const pollTimeout = 30 * time.Second
 	timer := time.NewTimer(pollTimeout)
@@ -150,11 +155,11 @@ func (e *Engine) handleReportAndAcquire(w http.ResponseWriter, r *http.Request) 
 	select {
 	case granted, ok := <-ch:
 		if !ok || !granted {
-			e.RemoveFromQueue(rep.ApplianceID)
+			e.RemoveFromQueue(key)
 			http.Error(w, `{"error":"no slot available"}`, http.StatusServiceUnavailable)
 			return
 		}
-		tok, found := e.ConsumeQueueToken(rep.ApplianceID)
+		tok, found := e.ConsumeQueueToken(key)
 		if !found {
 			log.Printf("[report-and-acquire] token missing after grant appliance=%s", rep.ApplianceID)
 			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
@@ -163,40 +168,59 @@ func (e *Engine) handleReportAndAcquire(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]string{"action": "PROCEED", "token": tok})
 
 	case <-timer.C:
-		e.RemoveFromQueue(rep.ApplianceID)
+		e.RemoveFromQueue(key)
 		http.Error(w, `{"error":"timeout waiting for slot"}`, http.StatusServiceUnavailable)
 
 	case <-r.Context().Done():
-		e.RemoveFromQueue(rep.ApplianceID)
+		e.RemoveFromQueue(key)
 	}
 }
 
 // ---- GET /status ----
 
 type statusResponse struct {
-	Calibrated      bool    `json:"calibrated"`
-	BucketLimit     int     `json:"bucket_limit"`
-	LocalRemaining  int     `json:"local_remaining"`
-	InFlight        int     `json:"in_flight"`
-	Available       int     `json:"available"`
-	QueueDepth      int     `json:"queue_depth"`
-	LockdownActive  bool    `json:"lockdown_active"`
-	LockdownUntil   *string `json:"lockdown_until,omitempty"`
-	WindowActive    bool    `json:"window_active"`
-	WindowEndTime   *string `json:"window_end_time,omitempty"`
-	PolicyWindowSec int     `json:"policy_window_sec"`
+	Calibrated       bool     `json:"calibrated"`
+	BucketLimit      int      `json:"bucket_limit"`
+	LocalRemaining   int      `json:"local_remaining"`
+	InFlight         int      `json:"in_flight"`
+	Available        int      `json:"available"`
+	QueueDepth       int      `json:"queue_depth"`
+	LostQuotaSlots   int      `json:"lost_quota_slots"`
+	LockdownActive   bool     `json:"lockdown_active"`
+	LockdownUntil    *string  `json:"lockdown_until,omitempty"`
+	WindowActive     bool     `json:"window_active"`
+	WindowEndTime    *string  `json:"window_end_time,omitempty"`
+	PolicyWindowSec  int      `json:"policy_window_sec"`
 	ActiveAppliances []string `json:"active_appliances"`
 
 	// Sustained budget. SustainedLimit is the live value: a 429 halves it and a
 	// clean window adds one back, so SustainedBaseline is what it recovers
 	// towards. Penalties is the lifetime 429 count.
-	SustainedLimit     int `json:"sustained_limit"`
-	SustainedBaseline  int `json:"sustained_baseline"`
-	SustainedUsed      int `json:"sustained_used"`
-	SustainedRemaining int `json:"sustained_remaining"`
-	SustainedWindowSec int `json:"sustained_window_sec"`
+	SustainedLimit     int     `json:"sustained_limit"`
+	SustainedBaseline  int     `json:"sustained_baseline"`
+	SustainedUsed      int     `json:"sustained_used"`
+	SustainedRemaining int     `json:"sustained_remaining"`
+	SustainedWindowSec int     `json:"sustained_window_sec"`
 	SustainedWindowEnd *string `json:"sustained_window_end,omitempty"`
-	Penalties          int `json:"penalties"`
+	Penalties          int     `json:"penalties"`
+
+	// Expected-abandon counters: tickets reclaimed by the reaper, late reports
+	// that arrived after their slot was already returned, and live tickets
+	// whose client reported status_code=0 after giving up on a hung NS request.
+	TicketTTLSec      int `json:"ticket_ttl_sec"`
+	ExpiredTickets    int `json:"expired_tickets"`
+	AbandonedReports  int `json:"abandoned_reports"`
+	AbandonedRequests int `json:"abandoned_requests"`
+
+	// Per-appliance window usage. Cap is 0 when no fairness cap is active.
+	ApplianceUsage []applianceUsage `json:"appliance_usage,omitempty"`
+}
+
+type applianceUsage struct {
+	ApplianceID string `json:"appliance_id"`
+	Grants      int    `json:"grants"`
+	Demand      int    `json:"demand"`
+	Cap         int    `json:"cap"`
 }
 
 func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -208,11 +232,7 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 	e.State.Lock()
 	defer e.State.Unlock()
 
-	avail := e.State.LocalRemaining - e.State.InFlight
-	if avail < 0 {
-		avail = 0
-	}
-
+	avail := e.State.Available()
 	sustainedRemaining := e.State.SustainedLimit - e.State.SustainedUsed
 	if sustainedRemaining < 0 {
 		sustainedRemaining = 0
@@ -221,14 +241,15 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := e.State.Config()
 
 	resp := statusResponse{
-		Calibrated:     e.State.Calibrated,
-		BucketLimit:    e.State.BucketLimit,
-		LocalRemaining: e.State.LocalRemaining,
-		InFlight:       e.State.InFlight,
-		Available:      avail,
-		QueueDepth:     e.Queue.Len(),
-		LockdownActive: e.State.LockdownActive,
-		WindowActive:   e.State.WindowActive,
+		Calibrated:      e.State.Calibrated,
+		BucketLimit:     e.State.BucketLimit,
+		LocalRemaining:  e.State.LocalRemaining,
+		InFlight:        e.State.InFlight,
+		Available:       avail,
+		QueueDepth:      e.Queue.Len(),
+		LostQuotaSlots:  e.State.LostQuotaSlots,
+		LockdownActive:  e.State.LockdownActive,
+		WindowActive:    e.State.WindowActive,
 		PolicyWindowSec: e.State.PolicyWindow(),
 
 		SustainedLimit:     e.State.SustainedLimit,
@@ -237,6 +258,11 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 		SustainedRemaining: sustainedRemaining,
 		SustainedWindowSec: e.State.SustainedWindowSec,
 		Penalties:          e.State.Penalties,
+
+		TicketTTLSec:      int(e.State.TicketTTL() / time.Second),
+		ExpiredTickets:    e.State.ExpiredTickets,
+		AbandonedReports:  e.State.AbandonedReports,
+		AbandonedRequests: e.State.AbandonedRequests,
 	}
 
 	if e.State.LockdownActive {
@@ -252,8 +278,36 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 		resp.SustainedWindowEnd = &s
 	}
 
-	for appID := range e.State.ActiveTickets {
-		resp.ActiveAppliances = append(resp.ActiveAppliances, appID)
+	for _, ticket := range e.State.ActiveTickets {
+		resp.ActiveAppliances = append(resp.ActiveAppliances, ticket.ApplianceID)
+	}
+
+	ids := make([]string, 0, len(e.State.ApplianceDemand)+len(e.State.ApplianceGrants))
+	seen := make(map[string]bool, len(ids))
+	add := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for id := range e.State.ApplianceDemand {
+		add(id)
+	}
+	for id := range e.State.ApplianceGrants {
+		add(id)
+	}
+	for id := range e.State.ApplianceLastDemand {
+		add(id)
+	}
+	sort.Strings(ids)
+	grantCap := e.State.ApplianceGrantCap()
+	for _, id := range ids {
+		resp.ApplianceUsage = append(resp.ApplianceUsage, applianceUsage{
+			ApplianceID: id,
+			Grants:      e.State.ApplianceGrants[id],
+			Demand:      e.State.ApplianceDemand[id],
+			Cap:         grantCap,
+		})
 	}
 
 	writeJSON(w, http.StatusOK, resp)

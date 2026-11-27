@@ -379,6 +379,9 @@
 </header>
 
 <main>
+  <!-- Compatibility hooks: external consumers (e.g. the wallpaper-engine
+       dashboard) scrape [data-field="window"] .v, [data-field="available"] .v,
+       and td.stat-val. Keep these classes when restyling. -->
   <!-- ================= live KPIs ================= -->
   <section class="kpis" aria-label="Live state">
     <div class="kpi" data-field="window">
@@ -391,7 +394,7 @@
               data-window-start="{{.Live.WindowStartUnix}}" data-window-end="{{.Live.WindowEndUnix}}"
               style="stroke-dasharray:182.2;stroke-dashoffset:0"></circle>
           </svg>
-          <span class="ring-num" data-countdown>{{.Live.WindowDisplay}}</span>
+          <span class="ring-num v" data-countdown>{{.Live.WindowDisplay}}</span>
         </div>
         <div class="kpi-col">
           <span class="pill info" data-window-tag{{if ne .Live.WindowAccuracy "ns"}} hidden{{end}}>from NS headers</span>
@@ -403,28 +406,28 @@
 
     <div class="kpi" data-field="available">
       <div class="kpi-label">Available slots</div>
-      <div class="kpi-value {{if gt .Live.Available 0}}ok{{else}}bad{{end}}" data-v>{{.Live.Available}}</div>
+      <div class="kpi-value v {{if gt .Live.Available 0}}ok{{else}}bad{{end}}" data-v>{{.Live.Available}}</div>
       <div class="kpi-sub">of <b data-local>{{.Live.LocalRemaining}}</b> local remaining</div>
       <div class="meter mt"><i class="{{if gt .Live.Available 0}}green{{else}}red{{end}}" data-avail-fill style="width:{{printf "%.0f" (pct .Live.Available .Live.LocalRemaining)}}%"></i></div>
     </div>
 
     <div class="kpi" data-field="inflight">
       <div class="kpi-label">In-flight</div>
-      <div class="kpi-value warn" data-v>{{.Live.InFlight}}</div>
+      <div class="kpi-value warn v" data-v>{{.Live.InFlight}}</div>
       <div class="kpi-sub">tickets awaiting report</div>
       <div class="meter mt"><i class="amber" data-inflight-fill style="width:{{printf "%.0f" (pct .Live.InFlight .Live.LocalRemaining)}}%"></i></div>
     </div>
 
     <div class="kpi" data-field="queue">
       <div class="kpi-label">Queue depth</div>
-      <div class="kpi-value {{if gt .Live.QueueDepth 0}}warn{{else}}ok{{end}}" data-v>{{.Live.QueueDepth}}</div>
+      <div class="kpi-value v {{if gt .Live.QueueDepth 0}}warn{{else}}ok{{end}}" data-v>{{.Live.QueueDepth}}</div>
       <div class="kpi-sub">waiting for a slot</div>
       <div class="meter mt"><i class="amber" data-queue-fill style="width:{{if gt .Live.QueueDepth 0}}100{{else}}0{{end}}%"></i></div>
     </div>
 
     <div class="kpi" data-field="sustained">
       <div class="kpi-label">Sustained budget</div>
-      <div class="kpi-value" data-v><span data-sust-used>{{.Live.SustainedUsed}}</span><span class="muted" style="font-size:16px;font-weight:600"> / <span data-sust-limit>{{.Live.SustainedLimit}}</span></span></div>
+      <div class="kpi-value v" data-v><span data-sust-used>{{.Live.SustainedUsed}}</span><span class="muted" style="font-size:16px;font-weight:600"> / <span data-sust-limit>{{.Live.SustainedLimit}}</span></span></div>
       <div class="kpi-sub">used in <b><span data-sust-window>{{.Live.SustainedWindowSec}}</span>s</b> rolling window</div>
       <div class="kpi-sub" title="The limit starts at the configured CAS_SUSTAINED_LIMIT. A 429 halves it; each clean window adds one back. The baseline is the configured value.">baseline <b data-sust-baseline>{{.Live.SustainedBaseline}}</b> · halves on 429</div>
       <div class="meter mt"><i class="violet" data-sust-fill style="width:{{printf "%.0f" (pct .Live.SustainedUsed .Live.SustainedLimit)}}%"></i></div>
@@ -432,7 +435,7 @@
 
     <div class="kpi" data-field="lockdown">
       <div class="kpi-label">Lockdown</div>
-      <div class="kpi-value {{if .Live.LockdownActive}}bad{{else}}ok{{end}}" data-v>{{if .Live.LockdownActive}}429{{else}}None{{end}}</div>
+      <div class="kpi-value v {{if .Live.LockdownActive}}bad{{else}}ok{{end}}" data-v>{{if .Live.LockdownActive}}429{{else}}None{{end}}</div>
       <div class="kpi-sub" data-lockdown-sub>{{if .Live.LockdownActive}}{{.Live.LockdownDisplay}}{{else}}No upstream penalty{{end}}</div>
       <div class="meter mt"><i class="{{if .Live.LockdownActive}}red{{else}}green{{end}}" style="width:{{if .Live.LockdownActive}}100{{else}}0{{end}}%"></i></div>
     </div>
@@ -586,35 +589,35 @@
           <tbody>
             <tr>
               <td class="stat-label"><b>Requests</b></td>
-              {{range .Periods}}<td class="num">{{commas .Stats.TotalRequests}}</td>{{end}}
+              {{range .Periods}}<td class="num stat-val">{{commas .Stats.TotalRequests}}</td>{{end}}
             </tr>
             <tr>
               <td class="stat-label">429 throttled</td>
-              {{range .Periods}}<td class="num {{if gt .Stats.Total429s 0}}stat-val-err{{end}}">{{commas .Stats.Total429s}}</td>{{end}}
+              {{range .Periods}}<td class="num stat-val {{if gt .Stats.Total429s 0}}stat-val-err{{end}}">{{commas .Stats.Total429s}}</td>{{end}}
             </tr>
             <tr>
               <td class="stat-label">4xx (non-429)</td>
-              {{range .Periods}}<td class="num">{{commas .Stats.Total4xx}}</td>{{end}}
+              {{range .Periods}}<td class="num stat-val">{{commas .Stats.Total4xx}}</td>{{end}}
             </tr>
             <tr>
               <td class="stat-label">5xx upstream</td>
-              {{range .Periods}}<td class="num">{{commas .Stats.Total5xx}}</td>{{end}}
+              {{range .Periods}}<td class="num stat-val">{{commas .Stats.Total5xx}}</td>{{end}}
             </tr>
             <tr>
               <td class="stat-label">External API usage</td>
-              {{range .Periods}}<td class="num">{{commas .Stats.TotalLegacyUsage}}</td>{{end}}
+              {{range .Periods}}<td class="num stat-val">{{commas .Stats.TotalLegacyUsage}}</td>{{end}}
             </tr>
             <tr>
               <td class="stat-label">Avg latency</td>
-              {{range .Periods}}<td class="num">{{printf "%.0f" .Stats.AvgLatencyMs}} ms</td>{{end}}
+              {{range .Periods}}<td class="num stat-val">{{printf "%.0f" .Stats.AvgLatencyMs}} ms</td>{{end}}
             </tr>
             <tr>
               <td class="stat-label">Throughput <span class="muted">/30s</span></td>
-              {{range .Periods}}<td class="num"><span class="bar-cell"><span class="cell-bar"><i style="width:{{printf "%.0f" .ThroughputPct}}%"></i></span>{{printf "%.1f" .ThroughputExcl}}</span></td>{{end}}
+              {{range .Periods}}<td class="num stat-val"><span class="bar-cell"><span class="cell-bar"><i style="width:{{printf "%.0f" .ThroughputPct}}%"></i></span>{{printf "%.1f" .ThroughputExcl}}</span></td>{{end}}
             </tr>
             <tr>
               <td class="stat-label">+ external <span class="muted">/30s</span></td>
-              {{range .Periods}}<td class="num">{{printf "%.1f" .ThroughputIncl}}</td>{{end}}
+              {{range .Periods}}<td class="num stat-val">{{printf "%.1f" .ThroughputIncl}}</td>{{end}}
             </tr>
           </tbody>
         </table>
@@ -896,7 +899,7 @@
     var av = document.querySelector('[data-field="available"] [data-v]');
     if (av) {
       av.textContent = d.available;
-      av.className = 'kpi-value ' + (d.available > 0 ? 'ok' : 'bad');
+      av.className = 'kpi-value v ' + (d.available > 0 ? 'ok' : 'bad');
     }
     setText('[data-local]', d.remaining);
     var af = document.querySelector('[data-avail-fill]');
@@ -913,7 +916,7 @@
     var q = document.querySelector('[data-field="queue"] [data-v]');
     if (q) {
       q.textContent = d.queueDepth;
-      q.className = 'kpi-value ' + (d.queueDepth > 0 ? 'warn' : 'ok');
+      q.className = 'kpi-value v ' + (d.queueDepth > 0 ? 'warn' : 'ok');
     }
     var qFill = document.querySelector('[data-queue-fill]');
     if (qFill) qFill.style.width = d.queueDepth > 0 ? '100%' : '0%';
@@ -932,7 +935,7 @@
     var lv = document.querySelector('[data-field="lockdown"] [data-v]');
     if (lv) {
       lv.textContent = d.lockdownActive ? '429' : 'None';
-      lv.className = 'kpi-value ' + (d.lockdownActive ? 'bad' : 'ok');
+      lv.className = 'kpi-value v ' + (d.lockdownActive ? 'bad' : 'ok');
     }
     setText('[data-lockdown-sub]', d.lockdownActive ? d.lockdownDisplay : 'No upstream penalty');
 

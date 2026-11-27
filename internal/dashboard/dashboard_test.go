@@ -1,9 +1,12 @@
 package dashboard
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,5 +64,74 @@ func TestAPIAnalyticsReturnsAlignedBucketsAndLatencySources(t *testing.T) {
 	}
 	if len(resp.Latency) != 1 || resp.Latency[0].ApplianceID != "a1" {
 		t.Fatalf("latencySources = %#v, want a1", resp.Latency)
+	}
+}
+
+// TestDashboardKeepsLegacyScraperMarkup locks in the HTML contract used by
+// external consumers such as the wallpaper-engine dashboard:
+//
+//	[data-field="available"] .v
+//	[data-field="window"] .v
+//	table .stat-val cells in the "Statistics" card
+//
+// The visual dashboard rewrite renamed these to [data-v] / .num and silently
+// broke those clients. Keep the legacy aliases even if the new markup changes
+// again.
+func TestDashboardKeepsLegacyScraperMarkup(t *testing.T) {
+	type period struct {
+		Label          string
+		Secs           float64
+		Stats          db.PeriodStats
+		ThroughputExcl float64
+		ThroughputIncl float64
+		ThroughputPct  float64
+	}
+	data := struct {
+		GeneratedAt     string
+		Live            liveStateJSON
+		Periods         []period
+		Logs            []db.RecentLog
+		Windows         []db.WindowRow
+		Anomalies       []db.AnomalyRow
+		Appliances      []string
+		ApplianceFilter string
+	}{
+		GeneratedAt: "test",
+		Live: liveStateJSON{
+			Available:     7,
+			WindowDisplay: "12s",
+			WindowSec:     30,
+			BucketLimit:   50,
+		},
+		Periods: []period{
+			{Label: "1m", Stats: db.PeriodStats{TotalRequests: 1}},
+			{Label: "1h"},
+			{Label: "1d"},
+			{Label: "30d"},
+		},
+		Appliances:      []string{"scrapper_alpha", "other_appliance"},
+		ApplianceFilter: "scrapper_alpha",
+	}
+
+	var buf bytes.Buffer
+	if err := dashTmpl.Execute(&buf, data); err != nil {
+		t.Fatalf("render dashboard: %v", err)
+	}
+	body := buf.String()
+
+	if !regexp.MustCompile(`(?s)<div class="kpi" data-field="window">.*?<span class="[^"]*\bv\b[^"]*" data-countdown>`).MatchString(body) {
+		t.Error("window KPI no longer exposes [data-field=window] .v")
+	}
+	if !regexp.MustCompile(`(?s)<div class="kpi" data-field="available">.*?<div class="[^"]*\bv\b[^"]*" data-v>`).MatchString(body) {
+		t.Error("available KPI no longer exposes [data-field=available] .v")
+	}
+
+	const statCells = 8 * 4 // 8 metric rows x 4 periods (1m, 1h, 1d, 30d)
+	if got := len(regexp.MustCompile(`<td class="[^"]*\bstat-val\b[^"]*">`).FindAllString(body, -1)); got != statCells {
+		t.Errorf("statistics table has %d .stat-val cells, want %d", got, statCells)
+	}
+
+	if !strings.Contains(body, `<option value="scrapper_alpha" selected>`) {
+		t.Error("appliance filter did not select the requested appliance")
 	}
 }

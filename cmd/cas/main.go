@@ -77,10 +77,12 @@ func main() {
 	handlers.RegisterRoutes(mux, eng)
 	dashboard.RegisterRoutes(mux, database, eng, st)
 
-	// Redirect / → /dashboard
+	// Redirect / → /dashboard, preserving the query string. External consumers
+	// (e.g. the wallpaper-engine dashboard) request /?appliance=<id> and expect
+	// to reach the filtered dashboard rather than the unfiltered one.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
-			http.Redirect(w, r, "/dashboard", http.StatusFound)
+			http.Redirect(w, r, dashboardRedirectTarget(r), http.StatusFound)
 			return
 		}
 		http.NotFound(w, r)
@@ -165,6 +167,16 @@ func main() {
 }
 
 // ---- Helpers ----
+
+// dashboardRedirectTarget preserves the query string when / redirects to
+// /dashboard, so legacy consumers that pass ?appliance=<id> keep their filter.
+func dashboardRedirectTarget(r *http.Request) string {
+	target := "/dashboard"
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	return target
+}
 
 func envStr(key, def string) string {
 	if v := os.Getenv(key); v != "" {

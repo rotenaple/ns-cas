@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/rotenaple/ns-cas/internal/db"
+	"github.com/rotenaple/ns-cas/internal/nation"
 	"github.com/rotenaple/ns-cas/internal/queue"
 	"github.com/rotenaple/ns-cas/internal/state"
 )
@@ -64,6 +65,16 @@ func testEngineWithConfig(t *testing.T, cfg state.Config) (*Engine, *state.State
 }
 
 // requireDB skips a persistence assertion when go-sqlite3 could not be loaded.
+func testNationStore(t *testing.T) *nation.Store {
+	t.Helper()
+	ns, err := nation.Open(filepath.Join(t.TempDir(), "nation.db"))
+	if err != nil {
+		ns = nation.NewMemory()
+	}
+	t.Cleanup(func() { _ = ns.Close() })
+	return ns
+}
+
 func requireDB(t *testing.T, eng *Engine) {
 	t.Helper()
 	if eng.DB == nil {
@@ -1022,5 +1033,78 @@ func TestAbandonedStatusZeroAfterReapIsExpected(t *testing.T) {
 					row.EventType)
 			}
 		}
+	}
+}
+
+func TestAcquireIntentAdmissionAndReportState(t *testing.T) {
+	eng, _ := testEngine(t)
+	ns := testNationStore(t)
+	eng.Nations = ns
+	eng.IntentMode = "enforce"
+
+	after := time.Now().UTC().Add(-time.Hour)
+	ns.Record(nation.Report{
+		Token: "external", ApplianceID: "issuebot-01", InstanceID: "i1",
+		Intent:  &nation.Intent{Nation: "aber_uniaion", Action: "issue_answer", CountsAsLogin: true},
+		Success: true,
+	})
+
+	skip := eng.TryAcquireOutcome(AcquireRequest{
+		ApplianceID: "obf-pinger-5001", InstanceID: "session-1",
+		PriorityClass: state.PriorityMedium,
+		Intent: &nation.Intent{
+			Nation: "aber_uniaion", Action: "ping",
+			Admission: &nation.Admission{SkipIfExternalLoginAfter: &after},
+		},
+	})
+	if skip.Action != "SKIP" || skip.Token != "" || skip.Code != 0 {
+		t.Fatalf("acquire outcome = %+v, want SKIP without token", skip)
+	}
+
+	proceed := eng.TryAcquireOutcome(AcquireRequest{
+		ApplianceID: "issuebot-01", InstanceID: "session-2",
+		PriorityClass: state.PriorityMedium,
+		Intent: &nation.Intent{
+			Nation: "aber_uniaion", Action: "issue_answer", CountsAsLogin: true,
+			Admission: &nation.Admission{SkipIfExternalLoginAfter: &after},
+		},
+	})
+	if proceed.Action != "PROCEED" || proceed.Token == "" {
+		t.Fatalf("same-appliance outcome = %+v, want PROCEED", proceed)
+	}
+
+	success := true
+	eng.HandleReport(Report{
+		Token: proceed.Token, ApplianceID: "issuebot-01", InstanceID: "session-2",
+		StatusCode: 200, Success: &success,
+	})
+	st, ok := ns.Get("aber_uniaion")
+	if !ok || st.LastLoginAt == nil || st.LastLoginAppliance != "issuebot-01" {
+		t.Fatalf("report state = %+v ok=%v", st, ok)
+	}
+}
+
+func TestAcquireIntentShadowReturnsProceed(t *testing.T) {
+	eng, _ := testEngine(t)
+	ns := testNationStore(t)
+	eng.Nations = ns
+	eng.IntentMode = "shadow"
+
+	after := time.Now().UTC().Add(-time.Hour)
+	ns.Record(nation.Report{
+		Token: "external", ApplianceID: "issuebot-01", InstanceID: "i1",
+		Intent:  &nation.Intent{Nation: "n", Action: "issue_answer", CountsAsLogin: true},
+		Success: true,
+	})
+	out := eng.TryAcquireOutcome(AcquireRequest{
+		ApplianceID: "obf-pinger", InstanceID: "i2",
+		PriorityClass: state.PriorityMedium,
+		Intent: &nation.Intent{
+			Nation: "n", Action: "ping",
+			Admission: &nation.Admission{SkipIfExternalLoginAfter: &after},
+		},
+	})
+	if out.Action != "PROCEED" || out.Token == "" || out.WouldSkip != "external_login" {
+		t.Fatalf("shadow outcome = %+v, want PROCEED with would_skip", out)
 	}
 }

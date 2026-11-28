@@ -7,12 +7,16 @@ package queue
 import (
 	"sort"
 	"time"
+
+	"github.com/rotenaple/ns-cas/internal/nation"
 )
 
 // Item is a waiting long-poll request.
 type Item struct {
 	Key           string
 	ApplianceID   string
+	InstanceID    string
+	Intent        *nation.Intent
 	PriorityClass string
 	BasePriority  float64
 	QueuedAt      time.Time

@@ -15,6 +15,10 @@ services:
     environment:
       CAS_PORT: "8080"
       CAS_DB_PATH: "/data/cas.db"
+      CAS_NATION_DB_PATH: "/data/nation.db"
+      # off | shadow | enforce. Intent is opt-in per request; old clients are
+      # unaffected. shadow computes would_skip but always proceeds.
+      CAS_INTENT_MODE: "${CAS_INTENT_MODE:-enforce}"
       # Optional: add a second HTTPS listener for HTTPS-served clients (e.g. Hare).
       # CAS_TLS_PORT: "8443"
       # CAS_CERT_FILE: "/certs/cas.crt"

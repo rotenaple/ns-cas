@@ -24,7 +24,9 @@ Open `http://192.168.1.50:8080/dashboard` for the live analytics dashboard.
 | `/acquire` | POST | Long-poll for a dispatch ticket (blocks up to 30 s) |
 | `/report` | POST | Fire-and-forget telemetry after NS responds |
 | `/report-and-acquire` | POST | Report the prior ticket and acquire a new one atomically |
-| `/status` | GET | Live quota state |
+| `/status` | GET | Live quota state, including intent mode/ledger count |
+| `/v1/nations/{nation}` | GET | Per-nation intent state |
+| `/v1/nations/query` | POST | Batch state query (`{"names":[...]}`, max 500) |
 | `/healthz` | GET | Liveness probe |
 | `/api/logs` | GET | Recent request log (JSON, `?n=100`) |
 | `/api/windows` | GET | Recent window detections (JSON) |
@@ -70,6 +72,55 @@ behind the current one. CAS uses `1 + backlog` to weight demand for [class quota
 All timestamps are RFC 3339. `retry_after` is only non-zero when `status_code = 429`.
 `ns_policy` is the `ratelimit-policy` header verbatim; send it, because it is the only
 header that says how long an allocation lasts.
+
+### Optional intent (phase 3)
+
+`/acquire` accepts an optional `intent` object:
+
+```json
+{
+  "appliance_id": "obf-pinger-5001",
+  "instance_id": "obf-pinger-5001-<uuid>",
+  "priority_class": "P2_MEDIUM",
+  "backlog": 3,
+  "intent": {
+    "id": "session-1-ping-nation_x",
+    "nation": "nation_x",
+    "action": "ping",
+    "counts_as_login": true,
+    "admission": {
+      "skip_if_external_login_after": "2026-11-20T00:00:00Z",
+      "shadow": false
+    }
+  }
+}
+```
+
+CAS binds the intent to the issued ticket. A report for that ticket may omit
+`nation`/`action`; they cannot be rewritten. `counts_as_login` only matters when
+`success` is true. `/report` accepts additive `success`, `event_id`, and
+`metadata` fields:
+
+```json
+{"token":"...","appliance_id":"...","status_code":200,
+ "success":true,"event_id":"session-1-ping-nation_x"}
+```
+
+Admission:
+
+* `skip_if_external_login_after`: return `SKIP` when a **different appliance**
+  logged in after the timestamp. Same-appliance logins are ignored so
+  overlapping pinger sessions do not suppress each other.
+* `skip_if_login_within_seconds`: convenience form with the same external rule.
+* `shadow`: return `PROCEED` with `would_skip` instead of `SKIP`.
+* `CAS_INTENT_MODE=off|shadow|enforce` controls server behavior. `off` ignores
+  admission, `shadow` computes `would_skip` without skipping, and `enforce`
+  honors it. Intent is opt-in, so old clients are unaffected.
+* `SKIP` and `BUSY` do not consume quota or issue a token.
+
+The ledger is stored in `CAS_NATION_DB_PATH` (default `/data/nation.db`),
+separate from `cas.db`. `CAS_INTENT_MODE` defaults to `enforce`; clients that do
+not send intents see exactly the old behavior.
 
 For `/report-and-acquire`, include `next_priority_class` (the class of the next request) and
 optionally `backlog` (same semantics as `/acquire`).
@@ -218,7 +269,9 @@ queue is not holding a ticket yet, and the queue/HTTP behavior is unchanged.
 | `CAS_TLS_PORT` | unset | Optional **additional** HTTPS listen port; the HTTP port keeps serving existing clients |
 | `CAS_CERT_FILE` | unset | TLS certificate path; with `CAS_KEY_FILE` enables HTTPS |
 | `CAS_KEY_FILE` | unset | TLS private key path; with `CAS_CERT_FILE` enables HTTPS |
-| `CAS_DB_PATH` | `/data/cas.db` | SQLite database path |
+| `CAS_DB_PATH` | `/data/cas.db` | SQLite analytics database path |
+| `CAS_NATION_DB_PATH` | `/data/nation.db` | Separate intent/nation-state ledger |
+| `CAS_INTENT_MODE` | `enforce` | `off`, `shadow` (compute `would_skip` but proceed), or `enforce` |
 | `CAS_AGING_WEIGHT` | `1.0` | Starvation prevention: rate at which low-priority tickets age into higher priority |
 | `CAS_MAX_QUEUE` | `100` | Max long-poll connections before returning 503 |
 | `CAS_TICKET_TTL_SEC` | `10` | Ticket lifetime before the reaper reclaims the slot. Keep it short: abandoned/hung NS calls should not hold capacity |

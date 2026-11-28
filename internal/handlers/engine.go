@@ -5,10 +5,12 @@ package handlers
 import (
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/rotenaple/ns-cas/internal/db"
+	"github.com/rotenaple/ns-cas/internal/nation"
 	"github.com/rotenaple/ns-cas/internal/queue"
 	"github.com/rotenaple/ns-cas/internal/state"
 )
@@ -31,14 +33,21 @@ type Report struct {
 	NSPolicy          string    `json:"ns_policy,omitempty"` // ratelimit-policy, e.g. "50;w=30"
 	StatusCode        int       `json:"status_code"`
 	RetryAfter        int       `json:"retry_after"`
+
+	// Phase 3 intent result. Success is a pointer so an old client that omits
+	// it is distinguishable from an explicit failure.
+	Success  *bool  `json:"success,omitempty"`
+	EventID  string `json:"event_id,omitempty"`
+	Metadata string `json:"metadata,omitempty"`
 }
 
 // AcquireRequest is the payload of POST /acquire.
 type AcquireRequest struct {
-	ApplianceID   string `json:"appliance_id"`
-	InstanceID    string `json:"instance_id,omitempty"`
-	PriorityClass string `json:"priority_class"`
-	Backlog       int    `json:"backlog,omitempty"` // pending requests behind this one
+	ApplianceID   string         `json:"appliance_id"`
+	InstanceID    string         `json:"instance_id,omitempty"`
+	PriorityClass string         `json:"priority_class"`
+	Backlog       int            `json:"backlog,omitempty"` // pending requests behind this one
+	Intent        *nation.Intent `json:"intent,omitempty"`
 }
 
 // clientKey scopes active tickets and queue entries to an individual instance
@@ -56,6 +65,11 @@ type Engine struct {
 	Queue    *queue.Queue
 	DB       *db.DB
 	MaxQueue int
+
+	// Nations is the optional per-nation intent ledger. When nil, intent
+	// metadata is ignored and old clients behave exactly as before.
+	Nations    *nation.Store
+	IntentMode string // off | shadow | enforce (empty = enforce)
 
 	// Notifier broadcasts state-change signals to SSE subscribers.
 	Notifier *Notifier
@@ -125,16 +139,30 @@ func (e *Engine) recordAnomaly(eventType, applianceID, token, detail string) {
 
 // ---- Acquire ----
 
-// TryAcquire attempts to immediately grant a ticket when quota is available,
-// or enqueues a long-poll waiter. It returns a channel that will receive true
-// (ticket granted) or false (timeout / shutdown / queue full).
-//
-// Returns:
-//
-//	token    – UUID string if immediately granted, empty if queued
-//	ch       – nil if immediately granted, otherwise the waiter channel
-//	code     – 409 if appliance already holds ticket, 503 if queue full, 0 otherwise
+// AcquireOutcome is the full result of an acquire, including the optional
+// intent verdict. Token/ch/code retain the old behavior.
+type AcquireOutcome struct {
+	Token     string
+	Wait      chan bool
+	Code      int
+	Action    string // PROCEED | SKIP
+	Reason    string
+	WouldSkip string
+	State     *nation.State
+}
+
+// TryAcquire preserves the original signature for existing callers and tests.
 func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, code int) {
+	out := e.TryAcquireOutcome(req)
+	return out.Token, out.Wait, out.Code
+}
+
+// TryAcquireOutcome attempts to immediately grant a ticket when quota is
+// available, or enqueues a long-poll waiter. Optional intent admission happens
+// before quota is touched; a SKIP consumes no slot.
+func (e *Engine) TryAcquireOutcome(req AcquireRequest) AcquireOutcome {
+	out := AcquireOutcome{Action: "PROCEED"}
+
 	e.State.Lock()
 	defer e.State.Unlock()
 
@@ -142,12 +170,43 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 
 	// Reject if this client instance already has an active ticket.
 	if _, exists := e.State.ActiveTickets[key]; exists {
-		return "", nil, 409
+		out.Code = 409
+		return out
 	}
 
 	// Also reject if this client instance is already in the wait queue (duplicate long-poll).
 	if e.Queue.HasAppliance(key) {
-		return "", nil, 409
+		out.Code = 409
+		return out
+	}
+
+	if req.Intent != nil {
+		if msg := nation.ValidateIntent(req.Intent); msg != "" {
+			out.Code = 400
+			out.Reason = msg
+			return out
+		}
+		if e.Nations != nil {
+			admit := e.Nations.Admit(req.Intent, req.ApplianceID, req.InstanceID, intentMode(e.IntentMode))
+			out.State = &admit.State
+			if admit.Invalid != "" {
+				out.Code = 400
+				out.Reason = admit.Invalid
+				return out
+			}
+			if admit.Reason != "" {
+				out.Reason = admit.Reason
+			}
+			if admit.WouldSkip {
+				out.WouldSkip = admit.Reason
+			}
+			if admit.Skip {
+				out.Action = "SKIP"
+				log.Printf("[acquire] intent skip appliance=%s instance=%s nation=%s reason=%s",
+					req.ApplianceID, req.InstanceID, req.Intent.Nation, admit.Reason)
+				return out
+			}
+		}
 	}
 
 	bp, ok := state.BasePriorities[req.PriorityClass]
@@ -172,6 +231,8 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 		ticket := &state.ActiveTicket{
 			Token:       tok,
 			ApplianceID: req.ApplianceID,
+			InstanceID:  req.InstanceID,
+			Intent:      req.Intent,
 			IssuedAt:    time.Now(),
 		}
 		e.State.InFlight++
@@ -182,19 +243,23 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 		log.Printf("[acquire] immediate grant appliance=%s instance=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
 			req.ApplianceID, req.InstanceID, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
 		e.Notifier.Notify()
-		return tok, nil, 0
+		out.Token = tok
+		return out
 	}
 
 	// Check queue capacity.
 	if e.Queue.Len() >= e.MaxQueue {
-		return "", nil, 503
+		out.Code = 503
+		return out
 	}
 
 	// Enqueue long-poll waiter.
-	ch = make(chan bool, 1)
+	ch := make(chan bool, 1)
 	e.Queue.Enqueue(&queue.Item{
 		Key:           key,
 		ApplianceID:   req.ApplianceID,
+		InstanceID:    req.InstanceID,
+		Intent:        req.Intent,
 		PriorityClass: req.PriorityClass,
 		BasePriority:  bp,
 		QueuedAt:      time.Now(),
@@ -203,7 +268,19 @@ func (e *Engine) TryAcquire(req AcquireRequest) (token string, ch chan bool, cod
 	})
 	log.Printf("[acquire] queued appliance=%s instance=%s priority=%s queue_depth=%d", req.ApplianceID, req.InstanceID, req.PriorityClass, e.Queue.Len())
 	e.Notifier.Notify()
-	return "", ch, 0
+	out.Wait = ch
+	return out
+}
+
+func intentMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "off", "shadow", "enforce":
+		return strings.ToLower(strings.TrimSpace(mode))
+	case "":
+		return "enforce"
+	default:
+		return "enforce"
+	}
 }
 
 // GrantFromQueue grants a ticket to the item retrieved from the queue.
@@ -217,6 +294,8 @@ func (e *Engine) GrantFromQueue(item *queue.Item) string {
 	ticket := &state.ActiveTicket{
 		Token:       tok,
 		ApplianceID: item.ApplianceID,
+		InstanceID:  item.InstanceID,
+		Intent:      item.Intent,
 		IssuedAt:    time.Now(),
 	}
 	e.State.InFlight++
@@ -243,6 +322,7 @@ type reportResult struct {
 	isLockdown bool
 	skipLog    bool // abandoned request: no NS headers, do not persist a log row
 	logEntry   db.LogEntry
+	ticket     *state.ActiveTicket
 }
 
 // processReportUnderLock handles the report processing while caller holds state.Lock().
@@ -294,7 +374,7 @@ func (e *Engine) processReportUnderLock(r Report) reportResult {
 			r.ApplianceID, r.InstanceID, r.Token)
 		// No api_logs row: it would carry sentinel negative quota values and
 		// distort the dashboard's external-usage and latency series.
-		return reportResult{ok: true, skipLog: true}
+		return reportResult{ok: true, skipLog: true, ticket: ticket}
 	}
 
 	if r.NSRateLimit > 0 {
@@ -325,6 +405,7 @@ func (e *Engine) processReportUnderLock(r Report) reportResult {
 			ok:         true,
 			isLockdown: true,
 			logEntry:   buildEntry(r, snapTicket, 0),
+			ticket:     ticket,
 		}
 	}
 
@@ -350,6 +431,7 @@ func (e *Engine) processReportUnderLock(r Report) reportResult {
 		ok:         true,
 		isLockdown: false,
 		logEntry:   buildEntry(r, snapTicket, impliedLegacy),
+		ticket:     ticket,
 	}
 }
 
@@ -474,6 +556,23 @@ func (e *Engine) HandleReport(r Report) {
 		return
 	}
 	e.State.Unlock()
+	if e.Nations != nil && res.ticket != nil && res.ticket.Intent != nil {
+		success := r.StatusCode >= 200 && r.StatusCode < 300
+		if r.StatusCode == 0 {
+			success = false
+		} else if r.Success != nil {
+			success = *r.Success
+		}
+		e.Nations.Record(nation.Report{
+			Token:       r.Token,
+			ApplianceID: res.ticket.ApplianceID,
+			InstanceID:  res.ticket.InstanceID,
+			Intent:      res.ticket.Intent,
+			Success:     success,
+			EventID:     r.EventID,
+			Metadata:    r.Metadata,
+		})
+	}
 	e.recordReportLog(res)
 	e.notify()
 	e.Notifier.Notify()

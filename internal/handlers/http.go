@@ -5,7 +5,10 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
+
+	"github.com/rotenaple/ns-cas/internal/nation"
 )
 
 // RegisterRoutes wires all HTTP routes on the given mux.
@@ -13,6 +16,8 @@ func RegisterRoutes(mux *http.ServeMux, eng *Engine) {
 	mux.HandleFunc("/acquire", eng.handleAcquire)
 	mux.HandleFunc("/report", eng.handleReport)
 	mux.HandleFunc("/report-and-acquire", eng.handleReportAndAcquire)
+	mux.HandleFunc("/v1/nations/query", eng.handleNationQuery)
+	mux.HandleFunc("/v1/nations/", eng.handleNationGet)
 	mux.HandleFunc("/status", eng.handleStatus)
 	mux.HandleFunc("/healthz", eng.handleHealthz)
 }
@@ -34,9 +39,12 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		req.PriorityClass = "P2_MEDIUM"
 	}
 
-	token, ch, code := e.TryAcquire(req)
+	out := e.TryAcquireOutcome(req)
 
-	switch code {
+	switch out.Code {
+	case 400:
+		http.Error(w, `{"error":"`+out.Reason+`"}`, http.StatusBadRequest)
+		return
 	case 409:
 		http.Error(w, `{"error":"appliance already holds an active ticket"}`, http.StatusConflict)
 		return
@@ -45,9 +53,32 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if token != "" {
+	if out.Action == "SKIP" {
+		resp := map[string]any{"action": "SKIP", "reason": out.Reason}
+		if out.State != nil {
+			resp["state"] = out.State
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	writeAcquireResponse := func(token string) {
+		resp := map[string]any{"action": "PROCEED"}
+		if token != "" {
+			resp["token"] = token
+		}
+		if out.State != nil {
+			resp["state"] = out.State
+		}
+		if out.WouldSkip != "" {
+			resp["would_skip"] = out.WouldSkip
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+
+	if out.Token != "" {
 		// Immediate grant.
-		writeJSON(w, http.StatusOK, map[string]string{"action": "PROCEED", "token": token})
+		writeAcquireResponse(out.Token)
 		return
 	}
 
@@ -59,7 +90,7 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 	defer timer.Stop()
 
 	select {
-	case granted, ok := <-ch:
+	case granted, ok := <-out.Wait:
 		if !ok || !granted {
 			e.RemoveFromQueue(key)
 			http.Error(w, `{"error":"no slot available"}`, http.StatusServiceUnavailable)
@@ -73,7 +104,7 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"action": "PROCEED", "token": tok})
+		writeAcquireResponse(tok)
 
 	case <-timer.C:
 		e.RemoveFromQueue(key)
@@ -103,9 +134,11 @@ func (e *Engine) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fire-and-forget: respond immediately, process asynchronously.
+	// Process the report before acknowledging so intent state is visible to the
+	// next acquire. Quota persistence/logging still happens on background
+	// writers where applicable; the in-memory update is cheap.
+	e.HandleReport(rep)
 	w.WriteHeader(http.StatusNoContent)
-	go e.HandleReport(rep)
 }
 
 // ---- POST /report-and-acquire ----
@@ -214,6 +247,11 @@ type statusResponse struct {
 
 	// Per-appliance window usage. Cap is 0 when no fairness cap is active.
 	ApplianceUsage []applianceUsage `json:"appliance_usage,omitempty"`
+
+	// Phase 3 intent ledger.
+	IntentVersion  int    `json:"intent_version,omitempty"`
+	IntentMode     string `json:"intent_mode,omitempty"`
+	NationsTracked int    `json:"nations_tracked"`
 }
 
 type applianceUsage struct {
@@ -263,6 +301,12 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ExpiredTickets:    e.State.ExpiredTickets,
 		AbandonedReports:  e.State.AbandonedReports,
 		AbandonedRequests: e.State.AbandonedRequests,
+
+		IntentVersion: 1,
+		IntentMode:    intentMode(e.IntentMode),
+	}
+	if e.Nations != nil {
+		resp.NationsTracked = e.Nations.Count()
 	}
 
 	if e.State.LockdownActive {
@@ -311,6 +355,53 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// ---- Phase 3 nation read API ----
+
+func (e *Engine) handleNationGet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if e.Nations == nil {
+		http.Error(w, "nation ledger disabled", http.StatusServiceUnavailable)
+		return
+	}
+	name := nation.Normalize(strings.TrimPrefix(r.URL.Path, "/v1/nations/"))
+	if name == "" {
+		http.Error(w, "nation required", http.StatusBadRequest)
+		return
+	}
+	st, ok := e.Nations.Get(name)
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (e *Engine) handleNationQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if e.Nations == nil {
+		http.Error(w, "nation ledger disabled", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Names []string `json:"names"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(req.Names) > 500 {
+		http.Error(w, "too many names (max 500)", http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nations": e.Nations.Query(req.Names)})
 }
 
 // ---- GET /healthz ----

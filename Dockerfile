@@ -60,6 +60,8 @@ STOPSIGNAL SIGTERM
 # Retry-After NS reports for a 429.
 ENV CAS_PORT=8080 \
     CAS_DB_PATH=/data/cas.db \
+    CAS_NATION_DB_PATH=/data/nation.db \
+    CAS_INTENT_MODE=enforce \
     CAS_AGING_WEIGHT=1.0 \
     CAS_MAX_QUEUE=100 \
     CAS_TICKET_TTL_SEC=10 \

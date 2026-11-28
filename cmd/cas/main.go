@@ -16,6 +16,7 @@ import (
 	"github.com/rotenaple/ns-cas/internal/dashboard"
 	"github.com/rotenaple/ns-cas/internal/db"
 	"github.com/rotenaple/ns-cas/internal/handlers"
+	"github.com/rotenaple/ns-cas/internal/nation"
 	"github.com/rotenaple/ns-cas/internal/queue"
 	"github.com/rotenaple/ns-cas/internal/state"
 )
@@ -24,6 +25,8 @@ func main() {
 	// ---- Configuration from environment ----
 	port := envStr("CAS_PORT", "8080")
 	dbPath := envStr("CAS_DB_PATH", "/data/cas.db")
+	nationDBPath := envStr("CAS_NATION_DB_PATH", "/data/nation.db")
+	intentMode := envStr("CAS_INTENT_MODE", "enforce")
 	agingW := envFloat("CAS_AGING_WEIGHT", 1.0)
 	maxQueue := envInt("CAS_MAX_QUEUE", 100)
 	certFile := os.Getenv("CAS_CERT_FILE")
@@ -57,6 +60,7 @@ func main() {
 		cfg.SustainedMinLimit, cfg.SustainedMaxLimit)
 	log.Printf("[cas] fairness — appliance_max_fraction=%.2f appliance_max_per_window=%d (0=disabled) appliance_active_window_mult=%d ticket_ttl=%ds",
 		cfg.ApplianceMaxFraction, cfg.ApplianceMaxPerWindow, cfg.ApplianceActiveWindowMult, cfg.TicketTTLSec)
+	log.Printf("[cas] intents — mode=%s nation_db=%s", intentMode, nationDBPath)
 
 	// ---- Database ----
 	database, err := db.Open(dbPath)
@@ -65,12 +69,20 @@ func main() {
 	}
 	defer database.Close()
 
+	nationDB, err := nation.Open(nationDBPath)
+	if err != nil {
+		log.Fatalf("[cas] nation ledger init failed: %v", err)
+	}
+	defer nationDB.Close()
+
 	// ---- State + Queue ----
 	st := state.New(cfg)
 	q := queue.New(agingW)
 
 	// ---- Engine (launches background goroutines) ----
 	eng := handlers.NewEngine(st, q, database, maxQueue)
+	eng.Nations = nationDB
+	eng.IntentMode = intentMode
 
 	// ---- HTTP router ----
 	mux := http.NewServeMux()

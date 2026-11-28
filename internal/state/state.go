@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rotenaple/ns-cas/internal/nation"
 )
 
 // DefaultTicketTTLSec is how long a ticket lives before the reaper reclaims
@@ -151,6 +153,8 @@ func ParsePolicyWindow(policy string) int {
 type ActiveTicket struct {
 	Token             string
 	ApplianceID       string
+	InstanceID        string
+	Intent            *nation.Intent
 	IssuedAt          time.Time
 	ExpectedRemaining int // LocalRemaining - InFlight at moment of dispatch (post-increment)
 }

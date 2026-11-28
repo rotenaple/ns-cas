@@ -7,8 +7,8 @@ import (
 
 // Notifier manages SSE subscribers and broadcasts state-change signals.
 type Notifier struct {
-	mu   sync.Mutex
-	subs map[string]chan struct{}
+	mu    sync.Mutex
+	subs  map[string]chan struct{}
 	idSeq int
 }
 

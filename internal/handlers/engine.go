@@ -188,7 +188,9 @@ func (e *Engine) TryAcquireOutcome(req AcquireRequest) AcquireOutcome {
 		}
 		if e.Nations != nil {
 			admit := e.Nations.Admit(req.Intent, req.ApplianceID, req.InstanceID, intentMode(e.IntentMode))
-			out.State = &admit.State
+			if admit.State.Nation != "" {
+				out.State = &admit.State
+			}
 			if admit.Invalid != "" {
 				out.Code = 400
 				out.Reason = admit.Invalid

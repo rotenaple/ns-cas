@@ -119,6 +119,26 @@ func TestAcquireAutoLeaseAndReportRelease(t *testing.T) {
 	}
 }
 
+func TestAcquireAutoLeaseBusy(t *testing.T) {
+	eng, _ := testEngine(t)
+	eng.Nations = nation.NewMemory()
+	held := eng.Nations.AcquireLease("nation_x", "scrapper", "run-1", "cards", time.Minute).Lease
+	if held == nil {
+		t.Fatal("no lease")
+	}
+	out := eng.TryAcquireOutcome(AcquireRequest{
+		ApplianceID: "pinger", InstanceID: "run-2", PriorityClass: "P2_MEDIUM",
+		Intent: &nation.Intent{Nation: "nation_x", Action: "ping", CountsAsLogin: true},
+		Lease:  &nation.LeaseRequest{Nation: "nation_x", Action: "ping", TTLSeconds: 60},
+	})
+	if out.Code != 409 || out.Action != "BUSY" || out.LeaseHolder == nil {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if _, ok := eng.State.ActiveTickets[clientKey("pinger", "run-2")]; ok {
+		t.Fatal("ticket granted while lease was busy")
+	}
+}
+
 func TestAcquireIntentRequiresLiveLease(t *testing.T) {
 	eng, _ := testEngine(t)
 	eng.Nations = nation.NewMemory()

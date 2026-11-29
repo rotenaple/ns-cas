@@ -442,6 +442,41 @@
   </section>
 
   <div class="grid">
+    <!-- ================= nation leases ================= -->
+    <article class="card span-12">
+      <div class="card-head">
+        <div>
+          <h2>Active nation leases <span class="count">{{len .Leases}}</span></h2>
+          <p>Per-nation auth sessions held across multi-call work · <a href="/v1/leases">JSON</a></p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Nation</th><th>Consumer</th><th>Instance</th><th>Action</th>
+              <th>Acquired</th><th>Expires</th><th class="num">Remaining</th>
+            </tr>
+          </thead>
+          <tbody>
+          {{range .Leases}}
+            <tr>
+              <td><b>{{.Nation}}</b></td>
+              <td>{{.Consumer}}</td>
+              <td class="muted" title="{{.Instance}}">{{.Instance}}</td>
+              <td><span class="tag p2">{{humanize .Action}}</span></td>
+              <td class="muted">{{.Acquired}}</td>
+              <td class="muted">{{.Expires}}</td>
+              <td class="num">{{.Remaining}}</td>
+            </tr>
+          {{else}}
+            <tr class="empty-row"><td colspan="7">No active nation leases</td></tr>
+          {{end}}
+          </tbody>
+        </table>
+      </div>
+    </article>
+
     <!-- ================= request volume ================= -->
     <article class="card span-8">
       <div class="card-head">

@@ -15,6 +15,7 @@ import (
 
 	"github.com/rotenaple/ns-cas/internal/db"
 	"github.com/rotenaple/ns-cas/internal/handlers"
+	"github.com/rotenaple/ns-cas/internal/nation"
 	"github.com/rotenaple/ns-cas/internal/state"
 )
 
@@ -74,6 +75,38 @@ type liveStateJSON struct {
 	SustainedRemaining int    `json:"sustainedRemaining"`
 	SustainedWindowSec int    `json:"sustainedWindowSec"`
 	Penalties          int    `json:"penalties"`
+}
+
+// leaseRow is the dashboard-friendly view of a per-nation auth lease.
+type leaseRow struct {
+	Nation    string
+	Consumer  string
+	Instance  string
+	Action    string
+	Acquired  string
+	Expires   string
+	Remaining string
+}
+
+func leaseRows(leases []nation.Lease) []leaseRow {
+	out := make([]leaseRow, 0, len(leases))
+	now := time.Now()
+	for _, l := range leases {
+		remaining := l.ExpiresAt.Sub(now)
+		if remaining < 0 {
+			remaining = 0
+		}
+		out = append(out, leaseRow{
+			Nation:    l.Nation,
+			Consumer:  l.ApplianceID,
+			Instance:  l.InstanceID,
+			Action:    l.Action,
+			Acquired:  l.AcquiredAt.Local().Format("02 Jan 15:04:05"),
+			Expires:   l.ExpiresAt.Local().Format("02 Jan 15:04:05"),
+			Remaining: remaining.Round(time.Second).String(),
+		})
+	}
+	return out
 }
 
 func (h *dashHandler) buildLiveState() liveStateJSON {
@@ -266,6 +299,11 @@ func (h *dashHandler) serveDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var leases []nation.Lease
+	if h.eng != nil && h.eng.Nations != nil {
+		leases = h.eng.Nations.Leases()
+	}
+
 	data := struct {
 		GeneratedAt     string
 		Live            liveStateJSON
@@ -275,6 +313,7 @@ func (h *dashHandler) serveDashboard(w http.ResponseWriter, r *http.Request) {
 		Anomalies       []db.AnomalyRow
 		Appliances      []string
 		ApplianceFilter string
+		Leases          []leaseRow
 	}{
 		GeneratedAt:     time.Now().Format("02 Jan 2006 15:04:05 MST"),
 		Live:            liveState,
@@ -284,6 +323,7 @@ func (h *dashHandler) serveDashboard(w http.ResponseWriter, r *http.Request) {
 		Anomalies:       anomalies,
 		Appliances:      appliances,
 		ApplianceFilter: applianceFilter,
+		Leases:          leaseRows(leases),
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

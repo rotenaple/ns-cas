@@ -48,6 +48,21 @@ func TestHTTPLeaseEndpoints(t *testing.T) {
 		t.Fatalf("lease = %+v", lease)
 	}
 
+	listResp, err := http.Get(srv.URL + "/v1/leases")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed struct {
+		Leases []nation.Lease `json:"leases"`
+	}
+	if err := json.NewDecoder(listResp.Body).Decode(&listed); err != nil {
+		t.Fatal(err)
+	}
+	listResp.Body.Close()
+	if len(listed.Leases) != 1 || listed.Leases[0].Token != lease.Token {
+		t.Fatalf("listed leases = %+v", listed.Leases)
+	}
+
 	resp = postJSON(t, srv, "/v1/leases", map[string]any{
 		"appliance_id": "pinger", "instance_id": "run-2",
 		"nation": "nation_x", "action": "issue", "ttl_seconds": 30,

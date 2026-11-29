@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"sort"
 	"strings"
 	"time"
 
@@ -246,6 +247,21 @@ func (s *Store) LeaseCount() int {
 		}
 	}
 	return n
+}
+
+// Leases returns active leases sorted by nation name.
+func (s *Store) Leases() []Lease {
+	now := time.Now().UTC()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Lease, 0, len(s.leases))
+	for _, lease := range s.leases {
+		if lease.ExpiresAt.After(now) {
+			out = append(out, lease)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Nation < out[j].Nation })
+	return out
 }
 
 func (s *Store) loadLeases() error {

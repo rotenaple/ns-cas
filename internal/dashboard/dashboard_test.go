@@ -95,6 +95,7 @@ func TestDashboardKeepsLegacyScraperMarkup(t *testing.T) {
 		Anomalies       []db.AnomalyRow
 		Appliances      []string
 		ApplianceFilter string
+		Leases          []leaseRow
 	}{
 		GeneratedAt: "test",
 		Live: liveStateJSON{
@@ -111,6 +112,10 @@ func TestDashboardKeepsLegacyScraperMarkup(t *testing.T) {
 		},
 		Appliances:      []string{"scrapper_alpha", "other_appliance"},
 		ApplianceFilter: "scrapper_alpha",
+		Leases: []leaseRow{{
+			Nation: "nation_x", Consumer: "scrapper_alpha", Instance: "run-1",
+			Action: "cards", Acquired: "now", Expires: "later", Remaining: "1m",
+		}},
 	}
 
 	var buf bytes.Buffer
@@ -133,5 +138,10 @@ func TestDashboardKeepsLegacyScraperMarkup(t *testing.T) {
 
 	if !strings.Contains(body, `<option value="scrapper_alpha" selected>`) {
 		t.Error("appliance filter did not select the requested appliance")
+	}
+	for _, want := range []string{"Active nation leases", "nation_x", "run-1", "cards"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("lease table missing %q", want)
+		}
 	}
 }

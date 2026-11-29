@@ -28,6 +28,14 @@ type leaseTokenRequest struct {
 }
 
 func (e *Engine) handleLeaseAcquire(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		if e.Nations == nil {
+			http.Error(w, "nation ledger disabled", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"leases": e.Nations.Leases()})
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return

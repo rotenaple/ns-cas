@@ -86,6 +86,16 @@ func TestLeaseExpiryAllowsTakeover(t *testing.T) {
 	}
 }
 
+func TestLeasesListsActiveSorted(t *testing.T) {
+	s := NewMemory()
+	s.AcquireLease("z_nation", "scrapper", "run-1", "cards", time.Minute)
+	s.AcquireLease("a_nation", "pinger", "run-1", "issue", time.Minute)
+	leases := s.Leases()
+	if len(leases) != 2 || leases[0].Nation != "a_nation" || leases[1].Nation != "z_nation" {
+		t.Fatalf("leases = %+v", leases)
+	}
+}
+
 func TestLeaseVisibleWithoutPriorState(t *testing.T) {
 	s := NewMemory()
 	lease := s.AcquireLease("nation_x", "scrapper", "run-1", "cards", time.Minute).Lease

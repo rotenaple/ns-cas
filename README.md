@@ -142,9 +142,15 @@ independent of the 10 s ticket lifetime.
 {"appliance_id":"ns-scrapper","instance_id":"run-uuid","token":"..."}
 // -> 204 (idempotent)
 
+// GET /v1/leases
+// -> 200 {"leases":[...]} (active leases, sorted by nation)
+
 // GET /v1/leases/{nation}
 // -> 200 lease or 404
 ```
+
+The dashboard shows active leases with consumer, instance, action, acquire and
+expiry times in the **Active nation leases** panel.
 
 Use the lease token on every acquire in the block:
 

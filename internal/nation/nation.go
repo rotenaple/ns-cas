@@ -229,10 +229,12 @@ func (s *Store) Get(name string) (State, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st, ok := s.states[name]
-	if !ok {
+	lease, hasLease := s.activeLeaseLocked(name, time.Now().UTC())
+	if !ok && !hasLease {
 		return st, false
 	}
-	if lease, has := s.activeLeaseLocked(name, time.Now().UTC()); has {
+	st.Nation = name
+	if hasLease {
 		st.Lease = &lease
 	}
 	return st, true
@@ -247,10 +249,12 @@ func (s *Store) Query(names []string) map[string]State {
 	for _, raw := range names {
 		name := Normalize(raw)
 		st, ok := s.states[name]
-		if !ok {
+		lease, hasLease := s.activeLeaseLocked(name, now)
+		if !ok && !hasLease {
 			continue
 		}
-		if lease, has := s.activeLeaseLocked(name, now); has {
+		st.Nation = name
+		if hasLease {
 			st.Lease = &lease
 		}
 		out[name] = st

@@ -39,15 +39,20 @@ type Report struct {
 	Success  *bool  `json:"success,omitempty"`
 	EventID  string `json:"event_id,omitempty"`
 	Metadata string `json:"metadata,omitempty"`
+
+	// ReleaseLease releases the intent's nation lease on terminal reports.
+	// Single-action clients set this; multi-call clients release explicitly.
+	ReleaseLease bool `json:"release_lease,omitempty"`
 }
 
 // AcquireRequest is the payload of POST /acquire.
 type AcquireRequest struct {
-	ApplianceID   string         `json:"appliance_id"`
-	InstanceID    string         `json:"instance_id,omitempty"`
-	PriorityClass string         `json:"priority_class"`
-	Backlog       int            `json:"backlog,omitempty"` // pending requests behind this one
-	Intent        *nation.Intent `json:"intent,omitempty"`
+	ApplianceID   string               `json:"appliance_id"`
+	InstanceID    string               `json:"instance_id,omitempty"`
+	PriorityClass string               `json:"priority_class"`
+	Backlog       int                  `json:"backlog,omitempty"` // pending requests behind this one
+	Intent        *nation.Intent       `json:"intent,omitempty"`
+	Lease         *nation.LeaseRequest `json:"lease,omitempty"`
 }
 
 // clientKey scopes active tickets and queue entries to an individual instance
@@ -142,13 +147,17 @@ func (e *Engine) recordAnomaly(eventType, applianceID, token, detail string) {
 // AcquireOutcome is the full result of an acquire, including the optional
 // intent verdict. Token/ch/code retain the old behavior.
 type AcquireOutcome struct {
-	Token     string
-	Wait      chan bool
-	Code      int
-	Action    string // PROCEED | SKIP
-	Reason    string
-	WouldSkip string
-	State     *nation.State
+	Token       string
+	Wait        chan bool
+	Code        int
+	Action      string // PROCEED | SKIP | BUSY
+	Reason      string
+	WouldSkip   string
+	State       *nation.State
+	Lease       *nation.Lease
+	LeaseHolder *nation.Lease
+	RetryAt     *time.Time
+	AutoLease   bool
 }
 
 // TryAcquire preserves the original signature for existing callers and tests.
@@ -202,13 +211,76 @@ func (e *Engine) TryAcquireOutcome(req AcquireRequest) AcquireOutcome {
 			if admit.WouldSkip {
 				out.WouldSkip = admit.Reason
 			}
+			if admit.Busy {
+				out.Code = 409
+				out.Action = "BUSY"
+				out.LeaseHolder = admit.Lease
+				out.RetryAt = admit.RetryAt
+				log.Printf("[acquire] intent busy appliance=%s instance=%s nation=%s reason=%s",
+					req.ApplianceID, req.InstanceID, req.Intent.Nation, admit.Reason)
+				return out
+			}
 			if admit.Skip {
 				out.Action = "SKIP"
+				out.LeaseHolder = admit.Lease
+				out.RetryAt = admit.RetryAt
 				log.Printf("[acquire] intent skip appliance=%s instance=%s nation=%s reason=%s",
 					req.ApplianceID, req.InstanceID, req.Intent.Nation, admit.Reason)
 				return out
 			}
+			if admit.Lease != nil {
+				out.Lease = admit.Lease
+			}
 		}
+	}
+
+	if req.Lease != nil {
+		if e.Nations == nil {
+			out.Code = 400
+			out.Reason = "nation ledger disabled"
+			return out
+		}
+		if req.Intent == nil {
+			out.Code = 400
+			out.Reason = "lease requires intent"
+			return out
+		}
+		leaseName := nation.Normalize(req.Lease.Nation)
+		if leaseName == "" {
+			leaseName = nation.Normalize(req.Intent.Nation)
+		}
+		if leaseName != nation.Normalize(req.Intent.Nation) {
+			out.Code = 400
+			out.Reason = "lease nation must match intent"
+			return out
+		}
+		action := strings.TrimSpace(req.Lease.Action)
+		if action == "" {
+			action = req.Intent.Action
+		}
+		ttl := time.Duration(req.Lease.TTLSeconds) * time.Second
+		// An auto-lease is acquired before the long-poll, so it must survive a
+		// 30 s queue wait plus the ticket's short lifetime.
+		if ttl < 60*time.Second {
+			ttl = 60 * time.Second
+		}
+		res := e.Nations.AcquireLease(leaseName, req.ApplianceID, req.InstanceID, action, ttl)
+		if res.Holder != nil {
+			out.Code = 409
+			out.Action = "BUSY"
+			out.Reason = res.Reason
+			out.LeaseHolder = res.Holder
+			out.RetryAt = res.RetryAt
+			return out
+		}
+		if res.Lease == nil {
+			out.Code = 400
+			out.Reason = res.Reason
+			return out
+		}
+		out.Lease = res.Lease
+		out.AutoLease = true
+		req.Intent.LeaseToken = res.Lease.Token
 	}
 
 	bp, ok := state.BasePriorities[req.PriorityClass]
@@ -574,10 +646,23 @@ func (e *Engine) HandleReport(r Report) {
 			EventID:     r.EventID,
 			Metadata:    r.Metadata,
 		})
+		e.releaseReportLease(r, res.ticket)
 	}
 	e.recordReportLog(res)
 	e.notify()
 	e.Notifier.Notify()
+}
+
+// releaseReportLease releases a single-action lease when the client asked the
+// report to do so. The lease token was bound to the ticket's intent at acquire.
+func (e *Engine) releaseReportLease(r Report, ticket *state.ActiveTicket) {
+	if !r.ReleaseLease || e.Nations == nil || ticket == nil || ticket.Intent == nil ||
+		ticket.Intent.LeaseToken == "" {
+		return
+	}
+	if _, err := e.Nations.ReleaseLease(ticket.Intent.LeaseToken, ticket.ApplianceID, ticket.InstanceID); err != nil {
+		log.Printf("[lease] release on report %s: %v", ticket.Intent.Nation, err)
+	}
 }
 
 // TryReportAndAcquire processes a report and immediately attempts to acquire
@@ -595,10 +680,32 @@ func (e *Engine) TryReportAndAcquire(r Report) (token string, ch chan bool, code
 	}
 	if res.isLockdown {
 		e.State.Unlock()
+		if e.Nations != nil && res.ticket != nil {
+			e.Nations.Record(nation.Report{
+				Token: r.Token, ApplianceID: res.ticket.ApplianceID,
+				InstanceID: res.ticket.InstanceID, Intent: res.ticket.Intent,
+				Success: false, EventID: r.EventID, Metadata: r.Metadata,
+			})
+			e.releaseReportLease(r, res.ticket)
+		}
 		e.recordReportLog(res)
 		e.notify()
 		e.Notifier.Notify()
 		return "", nil, 429
+	}
+	if e.Nations != nil && res.ticket != nil {
+		success := r.StatusCode >= 200 && r.StatusCode < 300
+		if r.StatusCode == 0 {
+			success = false
+		} else if r.Success != nil {
+			success = *r.Success
+		}
+		e.Nations.Record(nation.Report{
+			Token: r.Token, ApplianceID: res.ticket.ApplianceID,
+			InstanceID: res.ticket.InstanceID, Intent: res.ticket.Intent,
+			Success: success, EventID: r.EventID, Metadata: r.Metadata,
+		})
+		e.releaseReportLease(r, res.ticket)
 	}
 
 	// Track demand for the next acquire's class so the window budget is informed.

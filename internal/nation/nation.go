@@ -91,6 +91,12 @@ type Admission struct {
 	// SkipIfLoginWithinSeconds is the convenience form for clients without a
 	// local last-ping timestamp.
 	SkipIfLoginWithinSeconds int `json:"skip_if_login_within_seconds,omitempty"`
+	// SkipIfLeased asks CAS to skip when another consumer/instance holds the
+	// nation lease. Same-holder requests proceed.
+	SkipIfLeased bool `json:"skip_if_leased,omitempty"`
+	// RequireLease makes a missing/expired lease a BUSY verdict instead of
+	// proceeding unleased.
+	RequireLease bool `json:"require_lease,omitempty"`
 	// Shadow asks CAS to return PROCEED with would_skip even when enforcement
 	// is on. This is how clients run admission in shadow mode.
 	Shadow bool `json:"shadow,omitempty"`
@@ -112,15 +118,19 @@ type State struct {
 	Status              string     `json:"status,omitempty"`
 	StatusAt            *time.Time `json:"status_at,omitempty"`
 	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
+	// Lease is the current auth/work lease for the nation, when one exists.
+	Lease *Lease `json:"lease,omitempty"`
 }
 
 // AdmissionResult is the verdict returned by Admit.
 type AdmissionResult struct {
 	Skip      bool
+	Busy      bool
 	WouldSkip bool
 	Reason    string
 	RetryAt   *time.Time
 	State     State
+	Lease     *Lease
 	Invalid   string
 }
 
@@ -142,12 +152,13 @@ type Store struct {
 
 	mu     sync.RWMutex
 	states map[string]State
+	leases map[string]Lease
 }
 
 // NewMemory returns an in-memory ledger. It is used by tests and by builds
 // where the SQLite driver is unavailable; production should use Open.
 func NewMemory() *Store {
-	return &Store{states: map[string]State{}}
+	return &Store{states: map[string]State{}, leases: map[string]Lease{}}
 }
 
 // Open opens or creates the nation ledger.
@@ -161,8 +172,12 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("nation schema: %w", err)
 	}
-	s := &Store{db: db, states: map[string]State{}}
+	s := &Store{db: db, states: map[string]State{}, leases: map[string]Lease{}}
 	if err := s.load(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.loadLeases(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -199,6 +214,9 @@ func ValidateIntent(in *Intent) string {
 	if len(in.ID) > 200 {
 		return "invalid intent.id"
 	}
+	if len(in.LeaseToken) > 128 {
+		return "invalid intent.lease_token"
+	}
 	if in.Admission != nil && in.Admission.SkipIfLoginWithinSeconds < 0 {
 		return "invalid admission.skip_if_login_within_seconds"
 	}
@@ -211,19 +229,31 @@ func (s *Store) Get(name string) (State, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st, ok := s.states[name]
-	return st, ok
+	if !ok {
+		return st, false
+	}
+	if lease, has := s.activeLeaseLocked(name, time.Now().UTC()); has {
+		st.Lease = &lease
+	}
+	return st, true
 }
 
 // Query returns the states for a set of names. Unknown nations are omitted.
 func (s *Store) Query(names []string) map[string]State {
 	out := make(map[string]State, len(names))
+	now := time.Now().UTC()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, raw := range names {
 		name := Normalize(raw)
-		if st, ok := s.states[name]; ok {
-			out[name] = st
+		st, ok := s.states[name]
+		if !ok {
+			continue
 		}
+		if lease, has := s.activeLeaseLocked(name, now); has {
+			st.Lease = &lease
+		}
+		out[name] = st
 	}
 	return out
 }
@@ -242,7 +272,44 @@ func (s *Store) Admit(in *Intent, applianceID, instanceID, mode string) Admissio
 		return AdmissionResult{}
 	}
 	st, _ := s.Get(in.Nation)
+	if lease, ok := s.GetLease(in.Nation); ok {
+		st.Lease = &lease
+	}
 	res := AdmissionResult{State: st}
+
+	// Leases are enforced whenever the client uses them, regardless of the
+	// login-admission mode. A client that believes it holds a lease must not
+	// continue unleased if that lease expired or was taken over.
+	now := time.Now().UTC()
+	if in.LeaseToken != "" {
+		lease, ok := s.ValidateLease(in.LeaseToken, in.Nation, applianceID, instanceID)
+		if !ok {
+			res.Busy = true
+			res.Reason = "lease_expired"
+			if st.Lease != nil {
+				res.Lease = st.Lease
+				res.RetryAt = &st.Lease.ExpiresAt
+			}
+			return res
+		}
+		res.Lease = &lease
+	} else if in.Admission != nil && in.Admission.RequireLease {
+		res.Busy = true
+		res.Reason = "lease_required"
+		if st.Lease != nil {
+			res.Lease = st.Lease
+			res.RetryAt = &st.Lease.ExpiresAt
+		}
+		return res
+	} else if in.Admission != nil && in.Admission.SkipIfLeased && st.Lease != nil &&
+		(st.Lease.ApplianceID != applianceID || st.Lease.InstanceID != instanceID) {
+		res.Skip = true
+		res.Reason = "leased"
+		res.Lease = st.Lease
+		res.RetryAt = &st.Lease.ExpiresAt
+		return res
+	}
+
 	if in.Admission == nil || mode == "off" {
 		return res
 	}
@@ -256,7 +323,7 @@ func (s *Store) Admit(in *Intent, applianceID, instanceID, mode string) Admissio
 		}
 	}
 	if reason == "" && in.Admission.SkipIfLoginWithinSeconds > 0 && st.LastLoginAt != nil {
-		horizon := time.Now().UTC().Add(-time.Duration(in.Admission.SkipIfLoginWithinSeconds) * time.Second)
+		horizon := now.Add(-time.Duration(in.Admission.SkipIfLoginWithinSeconds) * time.Second)
 		if st.LastLoginAt.After(horizon) && st.LastLoginAppliance != applianceID {
 			reason = "external_login"
 			retryAt = st.LastLoginAt

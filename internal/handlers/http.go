@@ -16,6 +16,10 @@ func RegisterRoutes(mux *http.ServeMux, eng *Engine) {
 	mux.HandleFunc("/acquire", eng.handleAcquire)
 	mux.HandleFunc("/report", eng.handleReport)
 	mux.HandleFunc("/report-and-acquire", eng.handleReportAndAcquire)
+	mux.HandleFunc("/v1/leases", eng.handleLeaseAcquire)
+	mux.HandleFunc("/v1/leases/renew", eng.handleLeaseRenew)
+	mux.HandleFunc("/v1/leases/release", eng.handleLeaseRelease)
+	mux.HandleFunc("/v1/leases/", eng.handleLeaseGet)
 	mux.HandleFunc("/v1/nations/query", eng.handleNationQuery)
 	mux.HandleFunc("/v1/nations/", eng.handleNationGet)
 	mux.HandleFunc("/status", eng.handleStatus)
@@ -46,9 +50,24 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"`+out.Reason+`"}`, http.StatusBadRequest)
 		return
 	case 409:
+		if out.Action == "BUSY" {
+			resp := map[string]any{
+				"action": "BUSY",
+				"reason": out.Reason,
+			}
+			if out.LeaseHolder != nil {
+				resp["holder"] = out.LeaseHolder
+			}
+			if out.RetryAt != nil {
+				resp["retry_at"] = out.RetryAt.UTC().Format(time.RFC3339Nano)
+			}
+			writeJSON(w, http.StatusConflict, resp)
+			return
+		}
 		http.Error(w, `{"error":"appliance already holds an active ticket"}`, http.StatusConflict)
 		return
 	case 503:
+		e.releaseAutoLease(out, req)
 		http.Error(w, `{"error":"queue full"}`, http.StatusServiceUnavailable)
 		return
 	}
@@ -57,6 +76,12 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{"action": "SKIP", "reason": out.Reason}
 		if out.State != nil {
 			resp["state"] = out.State
+		}
+		if out.LeaseHolder != nil {
+			resp["holder"] = out.LeaseHolder
+		}
+		if out.RetryAt != nil {
+			resp["retry_at"] = out.RetryAt.UTC().Format(time.RFC3339Nano)
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -72,6 +97,9 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		}
 		if out.WouldSkip != "" {
 			resp["would_skip"] = out.WouldSkip
+		}
+		if out.Lease != nil {
+			resp["lease"] = out.Lease
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -108,11 +136,24 @@ func (e *Engine) handleAcquire(w http.ResponseWriter, r *http.Request) {
 
 	case <-timer.C:
 		e.RemoveFromQueue(key)
+		e.releaseAutoLease(out, req)
 		http.Error(w, `{"error":"timeout waiting for slot"}`, http.StatusServiceUnavailable)
 
 	case <-r.Context().Done():
 		e.RemoveFromQueue(key)
+		e.releaseAutoLease(out, req)
 		// Client disconnected; nothing to send.
+	}
+}
+
+// releaseAutoLease undoes a lease that was acquired only as part of a
+// single-action acquire but never reached a ticket (queue full/timeout/cancel).
+func (e *Engine) releaseAutoLease(out AcquireOutcome, req AcquireRequest) {
+	if !out.AutoLease || out.Lease == nil || e.Nations == nil {
+		return
+	}
+	if _, err := e.Nations.ReleaseLease(out.Lease.Token, req.ApplianceID, req.InstanceID); err != nil {
+		log.Printf("[lease] release after failed acquire %s: %v", out.Lease.Nation, err)
 	}
 }
 
@@ -248,10 +289,11 @@ type statusResponse struct {
 	// Per-appliance window usage. Cap is 0 when no fairness cap is active.
 	ApplianceUsage []applianceUsage `json:"appliance_usage,omitempty"`
 
-	// Phase 3 intent ledger.
+	// Phase 3 intent ledger and leases.
 	IntentVersion  int    `json:"intent_version,omitempty"`
 	IntentMode     string `json:"intent_mode,omitempty"`
 	NationsTracked int    `json:"nations_tracked"`
+	LeasesActive   int    `json:"leases_active"`
 }
 
 type applianceUsage struct {
@@ -307,6 +349,7 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if e.Nations != nil {
 		resp.NationsTracked = e.Nations.Count()
+		resp.LeasesActive = e.Nations.LeaseCount()
 	}
 
 	if e.State.LockdownActive {

@@ -70,16 +70,15 @@ var ClassConfigs = map[string]ClassConfig{
 // ratelimit-policy header. Everything else about the burst budget is taken from
 // the headers themselves.
 //
-// SustainedWindowSec is likewise only the starting value: NationStates reports
-// how long a penalty actually lasts, and NotePenalty adopts the reported
-// duration, so the default applies until the first 429 teaches CAS the real one.
+// The only published NS rate limit is the burst policy (ratelimit-limit and
+// ratelimit-policy). The 429 penalty duration is learned from Retry-After.
 type Config struct {
-	BucketLimit        int // fallback burst allowance when ratelimit-limit is absent
-	PolicyWindowSec    int // fallback for the w= component of ratelimit-policy
-	SustainedLimit     int // initial dispatches allowed per sustained window
-	SustainedWindowSec int // initial sustained window length, in seconds
-	SustainedMinLimit  int // floor the sustained allowance is cut down to by penalties
-	SustainedMaxLimit  int // ceiling the sustained allowance climbs back to
+	BucketLimit     int // fallback burst allowance when ratelimit-limit is absent
+	PolicyWindowSec int // fallback for the w= component of ratelimit-policy
+	// ExternalReserve is the number of bucket slots held back once
+	// uncoordinated external usage is observed in the current window. It keeps
+	// CAS from spending the last slots that another appliance is about to use.
+	ExternalReserve int
 
 	// TicketTTLSec is how long a dispatched ticket stays valid before the
 	// reaper reclaims it. The default is deliberately short: a hung NS request
@@ -102,16 +101,17 @@ type Config struct {
 	ApplianceActiveWindowMult int
 }
 
+// DefaultPenaltyWindowSec is the fallback lockdown duration when a 429 does
+// not carry Retry-After. The learned duration is kept for later 429s.
+const DefaultPenaltyWindowSec = 60
+
 // DefaultConfig returns the built-in limits, used when the environment does not
 // override them.
 func DefaultConfig() Config {
 	return Config{
 		BucketLimit:               50,
 		PolicyWindowSec:           30,
-		SustainedLimit:            300,
-		SustainedWindowSec:        900,
-		SustainedMinLimit:         25,
-		SustainedMaxLimit:         1200,
+		ExternalReserve:           10,
 		TicketTTLSec:              DefaultTicketTTLSec,
 		ApplianceMaxFraction:      DefaultApplianceMaxFraction,
 		ApplianceMaxPerWindow:     0,
@@ -203,23 +203,14 @@ type State struct {
 	WindowMinRemaining      int
 	WindowAccountedExternal int
 
-	// Sustained budget. NationStates also enforces a longer-run limit whose
-	// penalty duration it reports per response, and CAS had no model of it at
-	// all - so it could only react to a 429 by freezing every appliance instead
-	// of avoiding one. The window length is learned from the reported penalty.
-	SustainedWindowSec int
-	SustainedLimit     int
-	SustainedWindowEnd time.Time
-	SustainedUsed      int
+	// PenaltyWindowSec is the most recently learned 429 penalty duration. It
+	// is used as the lockdown length when a later 429 does not carry
+	// Retry-After.
+	PenaltyWindowSec int
+	Penalties        int // lifetime count of upstream 429s, for telemetry
 
-	// penaltyInWindow records whether the current sustained window saw a 429,
-	// so only genuinely clean windows earn the allowance back.
-	penaltyInWindow bool
-	Penalties       int // lifetime count of upstream 429s, for telemetry
-
-	// Hard lockdown while a reported penalty is still being served. Kept
-	// alongside the sustained window because it is what /report-and-acquire
-	// reports back and what the dashboard renders.
+	// Hard lockdown while a reported penalty is still being served. This is
+	// what /report-and-acquire reports back and what the dashboard renders.
 	LockdownActive bool
 	LockdownUntil  time.Time
 
@@ -272,23 +263,8 @@ func New(cfg Config) *State {
 	if cfg.PolicyWindowSec <= 0 {
 		cfg.PolicyWindowSec = 30
 	}
-	if cfg.SustainedWindowSec <= 0 {
-		cfg.SustainedWindowSec = 900
-	}
-	if cfg.SustainedLimit <= 0 {
-		cfg.SustainedLimit = 1
-	}
-	if cfg.SustainedMinLimit <= 0 {
-		cfg.SustainedMinLimit = 1
-	}
-	if cfg.SustainedMaxLimit < cfg.SustainedMinLimit {
-		cfg.SustainedMaxLimit = cfg.SustainedMinLimit
-	}
-	if cfg.SustainedLimit < cfg.SustainedMinLimit {
-		cfg.SustainedLimit = cfg.SustainedMinLimit
-	}
-	if cfg.SustainedLimit > cfg.SustainedMaxLimit {
-		cfg.SustainedLimit = cfg.SustainedMaxLimit
+	if cfg.ExternalReserve < 0 {
+		cfg.ExternalReserve = 0
 	}
 	if cfg.TicketTTLSec <= 0 {
 		cfg.TicketTTLSec = DefaultTicketTTLSec
@@ -324,15 +300,12 @@ func New(cfg Config) *State {
 		ApplianceLastDemand: make(map[string]time.Time),
 		ExpiredTokens:       make(map[string]time.Time),
 
-		PolicyWindowSec:    cfg.PolicyWindowSec,
-		SustainedWindowSec: cfg.SustainedWindowSec,
-		SustainedLimit:     cfg.SustainedLimit,
+		PolicyWindowSec:  cfg.PolicyWindowSec,
+		PenaltyWindowSec: DefaultPenaltyWindowSec,
 	}
 }
 
-// Config returns the operator-tunable limits this State was built with. The
-// sustained limit is mutated at runtime by penalties, so this is the baseline it
-// recovers towards rather than the current value.
+// Config returns the operator-tunable limits this State was built with.
 func (s *State) Config() Config { return s.cfg }
 
 // PolicyWindow returns the window length to trust from the policy header,
@@ -459,29 +432,35 @@ func (s *State) refreshRemaining(now time.Time) bool {
 	return true
 }
 
-// rollSustainedWindow advances the sustained window to cover now.
+// ExternalReserve is the number of bucket slots held back while uncoordinated
+// external usage is visible in the current burst window. Reserving the tail of
+// the bucket gives external apps room without CAS spending the last slots.
 // The caller must hold the lock.
-func (s *State) rollSustainedWindow(now time.Time) {
-	if !s.SustainedWindowEnd.IsZero() && now.Before(s.SustainedWindowEnd) {
-		return
+func (s *State) ExternalReserve() int {
+	if s.WindowAccountedExternal <= 0 {
+		return 0
 	}
-	if !s.SustainedWindowEnd.IsZero() && !s.penaltyInWindow {
-		s.creditCleanWindow()
+	reserve := s.cfg.ExternalReserve
+	if reserve <= 0 {
+		return 0
 	}
-	s.penaltyInWindow = false
-	s.SustainedUsed = 0
-	s.SustainedWindowEnd = now.Add(time.Duration(s.SustainedWindowSec) * time.Second)
+	if s.BucketLimit > 0 && reserve >= s.BucketLimit {
+		reserve = s.BucketLimit - 1
+	}
+	if reserve < 0 {
+		return 0
+	}
+	return reserve
 }
 
-// creditCleanWindow nudges the sustained allowance back towards its configured
-// baseline after a window that completed without a penalty. The step is one
-// request per window so a single unlucky report cannot talk CAS back into the
-// rate that provoked the penalty in the first place.
-// The caller must hold the lock.
-func (s *State) creditCleanWindow() {
-	if s.SustainedLimit < s.cfg.SustainedMaxLimit {
-		s.SustainedLimit++
+// Dispatchable is the number of tickets CAS may still grant after holding back
+// the external reserve. The caller must hold the lock.
+func (s *State) Dispatchable() int {
+	n := s.Available() - s.ExternalReserve()
+	if n < 0 {
+		return 0
 	}
+	return n
 }
 
 // ConsumeWindowOpened reports whether a fresh view of the remaining budget was
@@ -532,75 +511,36 @@ func (s *State) CanDispatch() bool {
 	}
 
 	s.refreshRemaining(now)
-	s.rollSustainedWindow(now)
-
-	if s.SustainedUsed >= s.SustainedLimit {
-		return false
-	}
-
-	return s.Available() > 0
+	return s.Dispatchable() > 0
 }
 
-// DeductSustained consumes one unit of the sustained budget. Callers must have
-// confirmed CanDispatch first. Every path that issues a ticket must call this,
-// or the sustained limit stops bounding anything.
-// The caller must hold the lock.
-func (s *State) DeductSustained() {
-	s.SustainedUsed++
-}
-
-// Penalty describes what NotePenalty changed, so the caller can log it.
+// Penalty describes the lockdown a 429 produced.
 type Penalty struct {
-	OldWindowSec int
-	NewWindowSec int
-	OldLimit     int
-	NewLimit     int
-	Until        time.Time
+	WindowSec int
+	Until     time.Time
 }
 
-// NotePenalty records an upstream 429.
-//
-// The penalty window is taken from the response rather than assumed, because
-// NationStates reports it per occurrence and the duration varies. The sustained
-// allowance is also cut: the 429 is direct evidence that the rate CAS was
-// dispatching exceeds what NationStates will tolerate over the long run, and
-// serving the penalty without lowering the rate just reproduces it.
+// NotePenalty records an upstream 429 and holds a lockdown for its reported
+// duration. It does not create or reduce any long-run CAS allowance: the
+// published NS budget is the 50/30s bucket, and external consumers can spend
+// that bucket independently of CAS.
 // The caller must hold the lock.
 func (s *State) NotePenalty(retryAfterSeconds int) Penalty {
-	if retryAfterSeconds > 0 {
-		s.SustainedWindowSec = retryAfterSeconds
+	if retryAfterSeconds <= 0 {
+		retryAfterSeconds = s.PenaltyWindowSec
 	}
-
-	p := Penalty{
-		OldWindowSec: s.SustainedWindowSec,
-		OldLimit:     s.SustainedLimit,
+	if retryAfterSeconds <= 0 {
+		retryAfterSeconds = s.PolicyWindow()
 	}
-
-	if s.SustainedLimit > s.cfg.SustainedMinLimit {
-		s.SustainedLimit /= 2
-		if s.SustainedLimit < s.cfg.SustainedMinLimit {
-			s.SustainedLimit = s.cfg.SustainedMinLimit
-		}
-	}
-
-	p.NewWindowSec = s.SustainedWindowSec
-	p.NewLimit = s.SustainedLimit
+	s.PenaltyWindowSec = retryAfterSeconds
 
 	now := time.Now()
-	p.Until = now.Add(time.Duration(s.SustainedWindowSec) * time.Second)
-
-	// Serve the penalty out of the sustained budget rather than a separate
-	// timer, so a dispatch cannot slip through the moment the sustained window
-	// rolls while the penalty is still running.
-	s.SustainedWindowEnd = p.Until
-	s.SustainedUsed = s.SustainedLimit
-	s.penaltyInWindow = true
+	until := now.Add(time.Duration(retryAfterSeconds) * time.Second)
+	s.LockdownActive = true
+	s.LockdownUntil = until
 	s.Penalties++
 
-	s.LockdownActive = true
-	s.LockdownUntil = p.Until
-
-	return p
+	return Penalty{WindowSec: retryAfterSeconds, Until: until}
 }
 
 // ResetClassBudgets reallocates per-class and shared dispatch quota for the new

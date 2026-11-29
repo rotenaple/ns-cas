@@ -9,10 +9,7 @@ func testConfig() Config {
 	return Config{
 		BucketLimit:               50,
 		PolicyWindowSec:           30,
-		SustainedLimit:            10,
-		SustainedWindowSec:        900,
-		SustainedMinLimit:         2,
-		SustainedMaxLimit:         20,
+		ExternalReserve:           10,
 		TicketTTLSec:              10,
 		ApplianceMaxFraction:      0.7,
 		ApplianceActiveWindowMult: 2,
@@ -27,10 +24,8 @@ func calibrated(t *testing.T) *State {
 	now := time.Now()
 	s.NoteHeaders(Headers{Limit: 50, Policy: "50;w=30", Remaining: 50, ResetSec: 30}, now)
 	// The first report opens a window and is expected to be recorded as such;
-	// consume it so tests only observe windows they cause themselves. Rolling the
-	// sustained window here establishes it, since it has no header to create it.
+	// consume it so tests only observe windows they cause themselves.
 	s.ConsumeWindowOpened()
-	s.rollSustainedWindow(now)
 	return s
 }
 
@@ -146,59 +141,58 @@ func TestFreshRemainingIsNotRefreshedEarly(t *testing.T) {
 	}
 }
 
-func TestSustainedBudgetBlocksDispatchWhenExhausted(t *testing.T) {
+func TestExternalReserveHoldsBackSlots(t *testing.T) {
 	s := calibrated(t)
-	s.SustainedLimit = 3
-	s.SustainedUsed = 3
-	if s.CanDispatch() {
-		t.Error("expected dispatch to stop once the sustained allowance is spent")
+	s.WindowAccountedExternal = 3
+	s.LocalRemaining = 50
+	s.InFlight = 0
+
+	if got := s.ExternalReserve(); got != 10 {
+		t.Fatalf("ExternalReserve = %d, want the configured 10", got)
 	}
-}
-
-func TestSustainedWindowRollsAndResets(t *testing.T) {
-	s := calibrated(t)
-	s.SustainedLimit = 10
-	s.SustainedUsed = 10
-	s.SustainedWindowEnd = time.Now().Add(-time.Second)
-
 	if !s.CanDispatch() {
-		t.Fatal("expected a rolled sustained window to release dispatch")
+		t.Fatal("50 available should still dispatch with a 10-slot reserve")
 	}
-	if s.SustainedUsed != 0 {
-		t.Errorf("SustainedUsed = %d, want 0 after the sustained window rolled", s.SustainedUsed)
+	s.InFlight = 40 // 10 raw slots left, exactly the reserve
+	if got := s.Dispatchable(); got != 0 {
+		t.Fatalf("Dispatchable = %d, want 0 at the reserve boundary", got)
+	}
+	if s.CanDispatch() {
+		t.Fatal("dispatch should stop at the external reserve boundary")
+	}
+
+	// No external usage means no reserve.
+	s.WindowAccountedExternal = 0
+	s.InFlight = 40
+	if got := s.Dispatchable(); got != 10 {
+		t.Fatalf("Dispatchable = %d, want 10 without external usage", got)
+	}
+	if !s.CanDispatch() {
+		t.Fatal("expected dispatch to resume once external usage is gone")
 	}
 }
 
-func TestSustainedDeductionIsCounted(t *testing.T) {
+func TestExternalReserveClampsToBucket(t *testing.T) {
 	s := calibrated(t)
-	s.SustainedLimit = 2
-	s.DeductSustained()
-	s.DeductSustained()
-	if s.SustainedUsed != 2 {
-		t.Errorf("SustainedUsed = %d, want 2", s.SustainedUsed)
-	}
-	if s.CanDispatch() {
-		t.Error("expected dispatch to stop at the sustained limit")
+	s.cfg.ExternalReserve = 200
+	s.WindowAccountedExternal = 1
+	if got := s.ExternalReserve(); got != s.BucketLimit-1 {
+		t.Fatalf("ExternalReserve = %d, want %d (bucket-1)", got, s.BucketLimit-1)
 	}
 }
 
 func TestNotePenaltyAdoptsReportedWindow(t *testing.T) {
 	s := calibrated(t)
-	s.SustainedWindowSec = 900
-
 	p := s.NotePenalty(894)
 
-	if p.NewWindowSec != 894 {
-		t.Errorf("sustained window = %d, want the 894s NS actually returned", p.NewWindowSec)
+	if p.WindowSec != 894 {
+		t.Errorf("window = %d, want the 894s NS actually returned", p.WindowSec)
 	}
-	if s.SustainedWindowSec != 894 {
-		t.Errorf("SustainedWindowSec = %d, want 894 wired back from the response", s.SustainedWindowSec)
+	if s.PenaltyWindowSec != 894 {
+		t.Errorf("PenaltyWindowSec = %d, want 894 wired back from the response", s.PenaltyWindowSec)
 	}
 	if !s.LockdownActive {
 		t.Error("expected the penalty to hold a lockdown")
-	}
-	if s.SustainedUsed != s.SustainedLimit {
-		t.Errorf("SustainedUsed = %d, want the sustained budget exhausted for the penalty", s.SustainedUsed)
 	}
 	if s.CanDispatch() {
 		t.Error("expected no dispatch while a penalty is being served")
@@ -214,70 +208,11 @@ func TestNotePenaltyWithNoRetryAfterKeepsLearnedWindow(t *testing.T) {
 	// release dispatch immediately and walk straight back into another 429.
 	p := s.NotePenalty(0)
 
-	if p.NewWindowSec != 894 {
-		t.Errorf("sustained window = %d, want the previously learned 894 to be kept", p.NewWindowSec)
+	if p.WindowSec != 894 {
+		t.Errorf("window = %d, want the previously learned 894 to be kept", p.WindowSec)
 	}
 	if !s.LockdownActive {
 		t.Error("expected the penalty to still be held")
-	}
-}
-
-func TestNotePenaltyHalvesLimitAndClampsAtMin(t *testing.T) {
-	s := calibrated(t)
-	s.SustainedLimit = 20
-	s.cfg.SustainedMinLimit = 2
-
-	if p := s.NotePenalty(894); p.NewLimit != 10 {
-		t.Errorf("limit after first penalty = %d, want 10 (halved)", p.NewLimit)
-	}
-	if p := s.NotePenalty(894); p.NewLimit != 5 {
-		t.Errorf("limit after second penalty = %d, want 5 (halved again)", p.NewLimit)
-	}
-	for i := 0; i < 10; i++ {
-		s.NotePenalty(894)
-	}
-	if s.SustainedLimit != 2 {
-		t.Errorf("limit = %d, want it clamped to the configured minimum 2", s.SustainedLimit)
-	}
-}
-
-func TestCleanSustainedWindowCreditsOneAndStopsAtMax(t *testing.T) {
-	s := calibrated(t)
-	s.SustainedLimit = 10
-	s.cfg.SustainedMaxLimit = 12
-
-	s.SustainedWindowEnd = time.Now().Add(-time.Second)
-	s.CanDispatch()
-	if s.SustainedLimit != 11 {
-		t.Errorf("limit after one clean window = %d, want 11", s.SustainedLimit)
-	}
-
-	s.SustainedWindowEnd = time.Now().Add(-time.Second)
-	s.CanDispatch()
-	if s.SustainedLimit != 12 {
-		t.Errorf("limit = %d, want it clamped to the configured maximum 12", s.SustainedLimit)
-	}
-
-	s.SustainedWindowEnd = time.Now().Add(-time.Second)
-	s.CanDispatch()
-	if s.SustainedLimit != 12 {
-		t.Errorf("limit = %d, want it to stay at the maximum", s.SustainedLimit)
-	}
-}
-
-func TestPenalisedWindowEarnsNothingBack(t *testing.T) {
-	s := calibrated(t)
-	s.SustainedLimit = 10
-	s.cfg.SustainedMaxLimit = 20
-	s.NotePenalty(894)
-
-	// Roll past the penalty window. The sustained limit must not creep back up,
-	// or a single unlucky report would restore the rate that caused it.
-	s.SustainedWindowEnd = time.Now().Add(-time.Second)
-	s.CanDispatch()
-
-	if s.SustainedLimit != 5 {
-		t.Errorf("limit = %d, want 5 — a penalised window credits nothing", s.SustainedLimit)
 	}
 }
 
@@ -292,7 +227,6 @@ func TestLockdownExpiryReleasesDispatch(t *testing.T) {
 
 	// Serve out the penalty.
 	s.LockdownUntil = time.Now().Add(-time.Second)
-	s.SustainedWindowEnd = time.Now().Add(-time.Second)
 
 	if !s.CanDispatch() {
 		t.Fatal("expected dispatch to resume once the penalty was served")
@@ -383,12 +317,9 @@ func TestReportedRefillOpensAFreshWindow(t *testing.T) {
 
 func TestNewClampsInconsistentConfig(t *testing.T) {
 	s := New(Config{
-		BucketLimit:        0,
-		PolicyWindowSec:    0,
-		SustainedLimit:     1,
-		SustainedWindowSec: 0,
-		SustainedMinLimit:  10,
-		SustainedMaxLimit:  5,
+		BucketLimit:     0,
+		PolicyWindowSec: 0,
+		ExternalReserve: -5,
 	})
 	if s.BucketLimit != 50 {
 		t.Errorf("BucketLimit = %d, want the 50 default for a zero value", s.BucketLimit)
@@ -396,11 +327,8 @@ func TestNewClampsInconsistentConfig(t *testing.T) {
 	if s.PolicyWindow() != 30 {
 		t.Errorf("PolicyWindow() = %d, want the 30 default for a zero value", s.PolicyWindow())
 	}
-	if s.SustainedLimit < 10 {
-		t.Errorf("SustainedLimit = %d, want it raised to the minimum 10", s.SustainedLimit)
-	}
-	if s.Config().SustainedMaxLimit < 10 {
-		t.Errorf("SustainedMaxLimit = %d, want it raised to at least the minimum", s.Config().SustainedMaxLimit)
+	if s.Config().ExternalReserve != 0 {
+		t.Errorf("ExternalReserve = %d, want a negative value clamped to 0", s.Config().ExternalReserve)
 	}
 	if s.Config().ApplianceActiveWindowMult != DefaultApplianceActiveWindowMult {
 		t.Errorf("ApplianceActiveWindowMult = %d, want the default %d for a zero value",

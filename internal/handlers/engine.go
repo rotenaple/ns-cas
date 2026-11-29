@@ -310,12 +310,12 @@ func (e *Engine) TryAcquireOutcome(req AcquireRequest) AcquireOutcome {
 			IssuedAt:    time.Now(),
 		}
 		e.State.InFlight++
-		e.State.DeductSustained()
 		e.State.NoteApplianceGrant(req.ApplianceID)
 		ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight - e.State.LostQuotaSlots
 		e.State.ActiveTickets[key] = ticket
-		log.Printf("[acquire] immediate grant appliance=%s instance=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
-			req.ApplianceID, req.InstanceID, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
+		log.Printf("[acquire] immediate grant appliance=%s instance=%s token=%s in_flight=%d remaining=%d external_used=%d reserve=%d",
+			req.ApplianceID, req.InstanceID, tok, e.State.InFlight, e.State.LocalRemaining,
+			e.State.WindowAccountedExternal, e.State.ExternalReserve())
 		e.Notifier.Notify()
 		out.Token = tok
 		return out
@@ -373,12 +373,12 @@ func (e *Engine) GrantFromQueue(item *queue.Item) string {
 		IssuedAt:    time.Now(),
 	}
 	e.State.InFlight++
-	e.State.DeductSustained()
 	e.State.NoteApplianceGrant(item.ApplianceID)
 	ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight - e.State.LostQuotaSlots
 	e.State.ActiveTickets[key] = ticket
-	log.Printf("[dispatch] grant appliance=%s key=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
-		item.ApplianceID, key, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
+	log.Printf("[dispatch] grant appliance=%s key=%s token=%s in_flight=%d remaining=%d external_used=%d reserve=%d",
+		item.ApplianceID, key, tok, e.State.InFlight, e.State.LocalRemaining,
+		e.State.WindowAccountedExternal, e.State.ExternalReserve())
 	return tok
 }
 
@@ -463,17 +463,12 @@ func (e *Engine) processReportUnderLock(r Report) reportResult {
 
 	if r.StatusCode == 429 {
 		// A 429 still carries the rate-limit headers, so fold them in before
-		// serving the penalty: NS reports how long the penalty lasts, and that
-		// duration drives the sustained window rather than a configured
-		// assumption. A missing or zero Retry-After keeps the window CAS has
-		// already learned instead of collapsing the penalty to nothing, which is
-		// what previously turned a 429 into an immediate half-bucket re-dispatch
-		// and then another 429.
+		// serving the penalty. Retry-After is the real penalty duration; the
+		// last learned duration is used if a later 429 omits it.
 		e.State.NoteHeaders(e.headersFrom(r), r.APIRecvAt)
 		p := e.State.NotePenalty(r.RetryAfter)
-		log.Printf("[report] penalty appliance=%s: window %ds->%ds sustained_limit %d->%d until=%s penalties_total=%d",
-			r.ApplianceID, p.OldWindowSec, p.NewWindowSec,
-			p.OldLimit, p.NewLimit, p.Until.Format(time.RFC3339), e.State.Penalties)
+		log.Printf("[report] penalty appliance=%s: lockdown=%ds until=%s penalties_total=%d",
+			r.ApplianceID, p.WindowSec, p.Until.Format(time.RFC3339), e.State.Penalties)
 		snapTicket := *ticket
 		return reportResult{
 			ok:         true,
@@ -727,12 +722,12 @@ func (e *Engine) TryReportAndAcquire(r Report) (token string, ch chan bool, code
 			IssuedAt:    time.Now(),
 		}
 		e.State.InFlight++
-		e.State.DeductSustained()
 		e.State.NoteApplianceGrant(r.ApplianceID)
 		ticket.ExpectedRemaining = e.State.LocalRemaining - e.State.InFlight - e.State.LostQuotaSlots
 		e.State.ActiveTickets[key] = ticket
-		log.Printf("[acquire] immediate grant (combined) appliance=%s instance=%s token=%s in_flight=%d remaining=%d sustained=%d/%d",
-			r.ApplianceID, r.InstanceID, tok, e.State.InFlight, e.State.LocalRemaining, e.State.SustainedUsed, e.State.SustainedLimit)
+		log.Printf("[acquire] immediate grant (combined) appliance=%s instance=%s token=%s in_flight=%d remaining=%d external_used=%d reserve=%d",
+			r.ApplianceID, r.InstanceID, tok, e.State.InFlight, e.State.LocalRemaining,
+			e.State.WindowAccountedExternal, e.State.ExternalReserve())
 		e.State.Unlock()
 		e.recordReportLog(res)
 		e.notify()
@@ -822,15 +817,16 @@ func (e *Engine) observeQuota(r Report) {
 	}
 
 	// NS reporting an empty budget while CAS still believes it holds some means
-	// the sustained allowance is too generous, or something outside CAS spent the
-	// quota. Either way it is worth seeing, because it is the only signal that the
-	// limit CAS is enforcing does not match the limit NS is enforcing.
+	// external usage, stale headers, or a fast refill. Record it so the gap is
+	// visible; CAS cannot rate-limit an appliance it does not control.
 	if r.NSRemaining == 0 && casRemaining > 0 {
 		e.recordAnomaly("ns_exhausted", r.ApplianceID, r.Token, fmt.Sprintf(
-			"cas_remaining=%d policy_window_sec=%d sustained_used=%d sustained_limit=%d sustained_window_sec=%d",
-			casRemaining, e.State.PolicyWindow(), e.State.SustainedUsed, e.State.SustainedLimit, e.State.SustainedWindowSec))
-		log.Printf("[report] NS out of budget while cas held %d (policy_window=%ds sustained=%d/%d) appliance=%s",
-			casRemaining, e.State.PolicyWindow(), e.State.SustainedUsed, e.State.SustainedLimit, r.ApplianceID)
+			"cas_remaining=%d policy_window_sec=%d external_used=%d external_reserve=%d",
+			casRemaining, e.State.PolicyWindow(),
+			e.State.WindowAccountedExternal, e.State.ExternalReserve()))
+		log.Printf("[report] NS out of budget while cas held %d (policy_window=%ds external_used=%d reserve=%d) appliance=%s",
+			casRemaining, e.State.PolicyWindow(),
+			e.State.WindowAccountedExternal, e.State.ExternalReserve(), r.ApplianceID)
 	}
 }
 

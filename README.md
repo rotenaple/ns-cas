@@ -345,10 +345,7 @@ queue is not holding a ticket yet, and the queue/HTTP behavior is unchanged.
 | `CAS_APPLIANCE_ACTIVE_WINDOW_MULT` | `2` | Number of policy windows an appliance's recent demand keeps it counted as active for fairness (minimum effective 1) |
 | `CAS_BUCKET_LIMIT` | `50` | Fallback burst allowance, used until `ratelimit-limit` arrives |
 | `CAS_POLICY_WINDOW_SEC` | `30` | Fallback for the `w=` component of `ratelimit-policy` |
-| `CAS_SUSTAINED_LIMIT` | `300` | Initial dispatches allowed per sustained window |
-| `CAS_SUSTAINED_WINDOW_SEC` | `900` | Initial sustained window length; superseded by the `Retry-After` NS reports |
-| `CAS_SUSTAINED_MIN_LIMIT` | `25` | Floor the sustained allowance is cut down to by penalties |
-| `CAS_SUSTAINED_MAX_LIMIT` | `1200` | Ceiling the sustained allowance climbs back to |
+| `CAS_EXTERNAL_RESERVE` | `10` | Bucket slots held back while uncoordinated external usage is visible; `0` disables |
 
 Setting `CAS_TLS_PORT` together with `CAS_CERT_FILE` / `CAS_KEY_FILE` starts an
 **additional** HTTPS-only listener on that port while `CAS_PORT` keeps serving
@@ -375,38 +372,48 @@ both normal operation and penalty:
 | `ratelimit-policy` | `50;w=30` — the only header that states how long an allocation lasts. Its `w=` is how long a reported remaining stays trustworthy |
 | `ratelimit-remaining` | The budget actually left, which is what gates dispatch |
 | `ratelimit-reset` | Countdown to the next refill. **Not** a window length |
-| `Retry-After` (on 429) | Penalty duration, which becomes the sustained window |
+| `Retry-After` (on 429) | Penalty duration used for the lockdown |
 
 The env vars above are cold-start and fallback only. `ratelimit-reset` is
 deliberately not used as a window length: doing so grants a fresh allowance
-several times faster than NS resets its own, which is what produced the
-sustained 429s CAS is meant to prevent.
+several times faster than NS resets its own.
 
-### Two budgets
+### Burst budget
 
-**Burst** — `ratelimit-remaining` is authoritative. CAS dispatches only while
+`ratelimit-remaining` is authoritative. CAS dispatches only while
 `remaining − in_flight > 0`. Once a reported figure is older than the policy
 window it is discarded and the bucket is assumed refilled, because a stale `0`
 would otherwise wedge CAS: the value only clears when a report arrives, and if
 the budget is what stopped dispatch then no report is coming.
 
-**Sustained** — NationStates also enforces a longer-run limit whose penalty
-duration it reports per occurrence. CAS caps dispatches across that window, and
-the window length is learned from `Retry-After` rather than assumed, since the
-duration varies.
+### External headroom
 
-The sustained allowance adapts, because the limit NS enforces is not published:
+CAS can only coordinate appliances that use CAS. Other applications sharing the
+same NS bucket can spend `ratelimit-remaining` between CAS's reports; that is
+the usual source of 429s. CAS measures the gap:
 
-- a 429 **halves** it — direct evidence the rate was too high — clamped to `CAS_SUSTAINED_MIN_LIMIT`
-- a sustained window that completes without a 429 **adds one** back, up to `CAS_SUSTAINED_MAX_LIMIT`
-- a window containing a penalty earns nothing back
+```text
+observed drop = BucketLimit - WindowMinRemaining
+expected CAS use = WindowReports + InFlight
+external = observed drop - expected CAS use
+```
 
-Every change is logged with the old and new values, and `/status` reports the
-live allowance against the configured baseline.
+When external usage is visible in the current window, CAS holds back
+`CAS_EXTERNAL_RESERVE` slots (default **10**) from `ratelimit-remaining`. For
+example, with 50 remaining and a reserve of 10, CAS will not dispatch below 40.
+This leaves room for the uncoordinated applications instead of CAS spending the
+last slots and causing a 429 for everyone. The reserve resets with the next NS
+policy window; set `CAS_EXTERNAL_RESERVE=0` to disable it.
 
-A 429 with no `Retry-After` keeps the window already learned rather than
-collapsing the penalty to zero. Collapsing it released dispatch immediately and
-walked straight back into another 429.
+### 429 lockdown
+
+A 429 still carries the rate-limit headers, so CAS folds them in and then holds
+a lockdown for `Retry-After`. The learned duration is kept if a later 429 omits
+the header. After the lockdown, CAS takes fresh headers rather than reusing the
+zeroed remaining from the penalty. There is no separate long-run CAS budget.
+
+A 429 with no `Retry-After` uses the last learned duration rather than
+collapsing the penalty to zero.
 
 ---
 
@@ -414,7 +421,7 @@ walked straight back into another 429.
 
 - **Zero-429 enforcement** — never dispatches when `ratelimit-remaining − in_flight ≤ 0`
 - **Header-driven quota** — allowance, window length and budget all come from `ratelimit-limit` / `ratelimit-policy` / `ratelimit-remaining`, never from a local model
-- **Sustained budget** — caps dispatches across the penalty window, whose length is learned from the `Retry-After` NS reports; the allowance halves on a 429 and recovers one request per clean window
+- **External headroom** — measures uncoordinated usage in the current NS window and holds back a configurable reserve (default 10) so CAS does not spend the last slots
 - **Class-based quota allocation** — at each window boundary, slots are divided across `P1_HIGH / P2_MEDIUM / P3_LOW` proportionally by demand with configurable hard ceilings; a shared spill pool absorbs unused budget
 - **Per-appliance fairness** — when several appliances have shown recent demand, each is capped to a configurable fraction of the bucket; a lone appliance can still use the full bucket
 - **Priority scheduling** — `P1_HIGH` / `P2_MEDIUM` / `P3_LOW` with aging-based starvation prevention

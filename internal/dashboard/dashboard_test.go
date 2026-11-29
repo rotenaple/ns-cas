@@ -14,6 +14,21 @@ import (
 	"github.com/rotenaple/ns-cas/internal/state"
 )
 
+func TestFaviconIsEmbeddedAndServed(t *testing.T) {
+	h := &dashHandler{}
+	rec := httptest.NewRecorder()
+	h.serveFavicon(rec, httptest.NewRequest("GET", "/favicon.svg", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "image/svg+xml" {
+		t.Errorf("Content-Type = %q, want image/svg+xml", got)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "<svg") || !strings.Contains(body, "viewBox") {
+		t.Errorf("favicon body is not an SVG: %q", body)
+	}
+}
+
 func TestAPIAnalyticsReturnsAlignedBucketsAndLatencySources(t *testing.T) {
 	database, err := db.Open(filepath.Join(t.TempDir(), "cas.db"))
 	if err != nil {

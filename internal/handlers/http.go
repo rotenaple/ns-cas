@@ -267,16 +267,12 @@ type statusResponse struct {
 	PolicyWindowSec  int      `json:"policy_window_sec"`
 	ActiveAppliances []string `json:"active_appliances"`
 
-	// Sustained budget. SustainedLimit is the live value: a 429 halves it and a
-	// clean window adds one back, so SustainedBaseline is what it recovers
-	// towards. Penalties is the lifetime 429 count.
-	SustainedLimit     int     `json:"sustained_limit"`
-	SustainedBaseline  int     `json:"sustained_baseline"`
-	SustainedUsed      int     `json:"sustained_used"`
-	SustainedRemaining int     `json:"sustained_remaining"`
-	SustainedWindowSec int     `json:"sustained_window_sec"`
-	SustainedWindowEnd *string `json:"sustained_window_end,omitempty"`
-	Penalties          int     `json:"penalties"`
+	// ExternalReserve is held back while uncoordinated external use is visible
+	// in the current burst window. Penalties is the lifetime 429 count.
+	ExternalUsed     int `json:"external_used"`
+	ExternalReserve  int `json:"external_reserve"`
+	PenaltyWindowSec int `json:"penalty_window_sec"`
+	Penalties        int `json:"penalties"`
 
 	// Expected-abandon counters: tickets reclaimed by the reaper, late reports
 	// that arrived after their slot was already returned, and live tickets
@@ -312,13 +308,7 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 	e.State.Lock()
 	defer e.State.Unlock()
 
-	avail := e.State.Available()
-	sustainedRemaining := e.State.SustainedLimit - e.State.SustainedUsed
-	if sustainedRemaining < 0 {
-		sustainedRemaining = 0
-	}
-
-	cfg := e.State.Config()
+	avail := e.State.Dispatchable()
 
 	resp := statusResponse{
 		Calibrated:      e.State.Calibrated,
@@ -332,12 +322,10 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 		WindowActive:    e.State.WindowActive,
 		PolicyWindowSec: e.State.PolicyWindow(),
 
-		SustainedLimit:     e.State.SustainedLimit,
-		SustainedBaseline:  cfg.SustainedLimit,
-		SustainedUsed:      e.State.SustainedUsed,
-		SustainedRemaining: sustainedRemaining,
-		SustainedWindowSec: e.State.SustainedWindowSec,
-		Penalties:          e.State.Penalties,
+		ExternalUsed:     e.State.WindowAccountedExternal,
+		ExternalReserve:  e.State.ExternalReserve(),
+		PenaltyWindowSec: e.State.PenaltyWindowSec,
+		Penalties:        e.State.Penalties,
 
 		TicketTTLSec:      int(e.State.TicketTTL() / time.Second),
 		ExpiredTickets:    e.State.ExpiredTickets,
@@ -359,10 +347,6 @@ func (e *Engine) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if e.State.WindowActive {
 		s := e.State.WindowEndTime.UTC().Format(time.RFC3339)
 		resp.WindowEndTime = &s
-	}
-	if !e.State.SustainedWindowEnd.IsZero() {
-		s := e.State.SustainedWindowEnd.UTC().Format(time.RFC3339)
-		resp.SustainedWindowEnd = &s
 	}
 
 	for _, ticket := range e.State.ActiveTickets {

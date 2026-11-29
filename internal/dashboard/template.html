@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>CAS — Coordinated Allocation Server</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>CAS - Coordinated Allocation Server</title>
 <style>
   :root{
     --bg:#0b0e14; --panel:#121722; --panel2:#151b27;
@@ -94,7 +95,7 @@
   .kpi[data-field="available"]::before{background:linear-gradient(90deg,var(--green),transparent)}
   .kpi[data-field="inflight"]::before{background:linear-gradient(90deg,var(--accent),transparent)}
   .kpi[data-field="queue"]::before{background:linear-gradient(90deg,var(--amber),transparent)}
-  .kpi[data-field="sustained"]::before{background:linear-gradient(90deg,var(--violet),transparent)}
+  .kpi[data-field="external"]::before{background:linear-gradient(90deg,var(--violet),transparent)}
   .kpi[data-field="lockdown"]::before{background:linear-gradient(90deg,var(--red),transparent)}
   .kpi-label{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);font-weight:600}
   .kpi-value{font-size:29px;font-weight:700;line-height:1.15;margin-top:6px;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
@@ -425,12 +426,12 @@
       <div class="meter mt"><i class="amber" data-queue-fill style="width:{{if gt .Live.QueueDepth 0}}100{{else}}0{{end}}%"></i></div>
     </div>
 
-    <div class="kpi" data-field="sustained">
-      <div class="kpi-label">Sustained budget</div>
-      <div class="kpi-value v" data-v><span data-sust-used>{{.Live.SustainedUsed}}</span><span class="muted" style="font-size:16px;font-weight:600"> / <span data-sust-limit>{{.Live.SustainedLimit}}</span></span></div>
-      <div class="kpi-sub">used in <b><span data-sust-window>{{.Live.SustainedWindowSec}}</span>s</b> rolling window</div>
-      <div class="kpi-sub" title="The limit starts at the configured CAS_SUSTAINED_LIMIT. A 429 halves it; each clean window adds one back. The baseline is the configured value.">baseline <b data-sust-baseline>{{.Live.SustainedBaseline}}</b> · halves on 429</div>
-      <div class="meter mt"><i class="violet" data-sust-fill style="width:{{printf "%.0f" (pct .Live.SustainedUsed .Live.SustainedLimit)}}%"></i></div>
+    <div class="kpi" data-field="external">
+      <div class="kpi-label">External reserve</div>
+      <div class="kpi-value v {{if gt .Live.ExternalReserve 0}}warn{{else}}ok{{end}}" data-v>{{.Live.ExternalReserve}}</div>
+      <div class="kpi-sub">slots held back for uncoordinated use</div>
+      <div class="kpi-sub">observed external: <b data-external-used>{{.Live.ExternalUsed}}</b> this window</div>
+      <div class="meter mt"><i class="violet" data-external-fill style="width:{{printf "%.0f" (pct .Live.ExternalReserve .Live.BucketLimit)}}%"></i></div>
     </div>
 
     <div class="kpi" data-field="lockdown">
@@ -956,15 +957,17 @@
     var qFill = document.querySelector('[data-queue-fill]');
     if (qFill) qFill.style.width = d.queueDepth > 0 ? '100%' : '0%';
 
-    setText('[data-sust-used]', d.sustainedUsed);
-    setText('[data-sust-limit]', d.sustainedLimit);
-    setText('[data-sust-baseline]', d.sustainedBaseline);
-    setText('[data-sust-window]', d.sustainedWindowSec);
-    var sf = document.querySelector('[data-sust-fill]');
-    if (sf) {
-      var p = d.sustainedLimit > 0 ? d.sustainedUsed / d.sustainedLimit * 100 : 0;
-      sf.style.width = Math.min(100, p).toFixed(0) + '%';
-      sf.className = p >= 95 ? 'red' : p >= 75 ? 'amber' : 'violet';
+    var ex = document.querySelector('[data-field="external"] [data-v]');
+    if (ex) {
+      ex.textContent = d.externalReserve;
+      ex.className = 'kpi-value v ' + (d.externalReserve > 0 ? 'warn' : 'ok');
+    }
+    setText('[data-external-used]', d.externalUsed);
+    var ef = document.querySelector('[data-external-fill]');
+    if (ef) {
+      var ep = d.bucketLimit > 0 ? d.externalReserve / d.bucketLimit * 100 : 0;
+      ef.style.width = Math.min(100, ep).toFixed(0) + '%';
+      ef.className = d.externalReserve > 0 ? 'amber' : 'violet';
     }
 
     var lv = document.querySelector('[data-field="lockdown"] [data-v]');

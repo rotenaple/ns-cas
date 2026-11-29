@@ -33,20 +33,15 @@ func main() {
 	keyFile := os.Getenv("CAS_KEY_FILE")
 	tlsPort := os.Getenv("CAS_TLS_PORT")
 
-	// Burst and sustained limits. NationStates publishes both as headers —
-	// ratelimit-limit, ratelimit-policy ("50;w=30"), ratelimit-remaining,
-	// ratelimit-reset, and Retry-After on a 429 — and CAS runs on those. The
-	// values here are only cold-start and fallback: PolicyWindowSec applies until
-	// a policy header arrives, and SustainedWindowSec until the first 429 reports
-	// a real penalty duration.
+	// Burst limits. NationStates publishes ratelimit-limit, ratelimit-policy
+	// ("50;w=30"), ratelimit-remaining, and Retry-After on a 429. CAS runs on
+	// those; the values here are only cold-start fallbacks. ExternalReserve is
+	// held back once uncoordinated external use is visible in the window.
 	defaults := state.DefaultConfig()
 	cfg := state.Config{
 		BucketLimit:               envInt("CAS_BUCKET_LIMIT", defaults.BucketLimit),
 		PolicyWindowSec:           envInt("CAS_POLICY_WINDOW_SEC", defaults.PolicyWindowSec),
-		SustainedLimit:            envInt("CAS_SUSTAINED_LIMIT", defaults.SustainedLimit),
-		SustainedWindowSec:        envInt("CAS_SUSTAINED_WINDOW_SEC", defaults.SustainedWindowSec),
-		SustainedMinLimit:         envInt("CAS_SUSTAINED_MIN_LIMIT", defaults.SustainedMinLimit),
-		SustainedMaxLimit:         envInt("CAS_SUSTAINED_MAX_LIMIT", defaults.SustainedMaxLimit),
+		ExternalReserve:           envInt("CAS_EXTERNAL_RESERVE", defaults.ExternalReserve),
 		TicketTTLSec:              envInt("CAS_TICKET_TTL_SEC", defaults.TicketTTLSec),
 		ApplianceMaxFraction:      envFloat("CAS_APPLIANCE_MAX_FRACTION", defaults.ApplianceMaxFraction),
 		ApplianceMaxPerWindow:     envInt("CAS_APPLIANCE_MAX_PER_WINDOW", defaults.ApplianceMaxPerWindow),
@@ -55,9 +50,8 @@ func main() {
 
 	log.Printf("[cas] starting — port=%s db=%s aging_weight=%.2f max_queue=%d",
 		port, dbPath, agingW, maxQueue)
-	log.Printf("[cas] fallback limits — burst=%d policy_window=%ds sustained=%d/%ds sustained_bounds=[%d,%d] (headers override)",
-		cfg.BucketLimit, cfg.PolicyWindowSec, cfg.SustainedLimit, cfg.SustainedWindowSec,
-		cfg.SustainedMinLimit, cfg.SustainedMaxLimit)
+	log.Printf("[cas] fallback limits — burst=%d policy_window=%ds external_reserve=%d (headers override)",
+		cfg.BucketLimit, cfg.PolicyWindowSec, cfg.ExternalReserve)
 	log.Printf("[cas] fairness — appliance_max_fraction=%.2f appliance_max_per_window=%d (0=disabled) appliance_active_window_mult=%d ticket_ttl=%ds",
 		cfg.ApplianceMaxFraction, cfg.ApplianceMaxPerWindow, cfg.ApplianceActiveWindowMult, cfg.TicketTTLSec)
 	log.Printf("[cas] intents — mode=%s nation_db=%s", intentMode, nationDBPath)

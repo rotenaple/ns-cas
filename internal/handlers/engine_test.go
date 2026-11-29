@@ -16,10 +16,7 @@ func testEngine(t *testing.T) (*Engine, *state.State) {
 	return testEngineWithConfig(t, state.Config{
 		BucketLimit:               50,
 		PolicyWindowSec:           30,
-		SustainedLimit:            10,
-		SustainedWindowSec:        900,
-		SustainedMinLimit:         2,
-		SustainedMaxLimit:         20,
+		ExternalReserve:           10,
 		TicketTTLSec:              10,
 		ApplianceMaxFraction:      0.7,
 		ApplianceActiveWindowMult: 2,
@@ -53,9 +50,8 @@ func testEngineWithConfig(t *testing.T, cfg state.Config) (*Engine, *state.State
 		notifyChan: make(chan struct{}, 64),
 	}
 
-	// Calibrate from one report so the burst path is header-driven, then let one
-	// CanDispatch establish the sustained window as it would in production. No
-	// report is handled for this seed, so no ticket is left outstanding.
+	// Calibrate from one report so the burst path is header-driven. No report
+	// is handled for this seed, so no ticket is left outstanding.
 	now := time.Now()
 	st.NoteHeaders(state.Headers{Limit: 50, Policy: "50;w=30", Remaining: 50, ResetSec: 30}, now)
 	st.ConsumeWindowOpened()
@@ -131,118 +127,24 @@ func successfulReport(applianceID, token string, remaining int) Report {
 	}
 }
 
-func TestTryAcquireDeductsSustained(t *testing.T) {
+func TestExternalReserveQueuesAtBoundary(t *testing.T) {
 	eng, st := testEngine(t)
-
 	st.Lock()
-	before := st.SustainedUsed
+	st.WindowAccountedExternal = 1
+	st.LocalRemaining = 50
+	st.InFlight = 40
 	st.Unlock()
 
-	token, _, code := eng.TryAcquire(AcquireRequest{ApplianceID: "a1", PriorityClass: state.PriorityHigh})
-	if code != 0 || token == "" {
-		t.Fatalf("expected an immediate grant, got token=%q code=%d", token, code)
-	}
-
-	st.Lock()
-	defer st.Unlock()
-	if st.SustainedUsed != before+1 {
-		t.Errorf("SustainedUsed = %d, want %d — the immediate grant path must deduct",
-			st.SustainedUsed, before+1)
-	}
-}
-
-func TestGrantFromQueueDeductsSustained(t *testing.T) {
-	eng, st := testEngine(t)
-
-	item := &queue.Item{
-		ApplianceID:   "a2",
-		PriorityClass: state.PriorityMedium,
-		BasePriority:  50,
-		QueuedAt:      time.Now(),
-		ResponseChan:  make(chan bool, 1),
-	}
-
-	st.Lock()
-	before := st.SustainedUsed
-	st.Unlock()
-
-	if tok := eng.GrantFromQueue(item); tok == "" {
-		t.Fatal("expected a token from GrantFromQueue")
-	}
-
-	st.Lock()
-	defer st.Unlock()
-	if st.SustainedUsed != before+1 {
-		t.Errorf("SustainedUsed = %d, want %d — GrantFromQueue must deduct",
-			st.SustainedUsed, before+1)
-	}
-}
-
-func TestReportAndAcquireDeductsSustained(t *testing.T) {
-	eng, st := testEngine(t)
-	reportFor(t, eng, "a3", 200)
-
-	st.Lock()
-	before := st.SustainedUsed
-	st.Unlock()
-
-	r := report("a3", 200, 50, 30, 50, "50;w=30", 0)
-	r.NextPriorityClass = state.PriorityHigh
-	token, _, code := eng.TryReportAndAcquire(r)
-	if code != 0 || token == "" {
-		t.Fatalf("expected an immediate grant, got token=%q code=%d", token, code)
-	}
-
-	st.Lock()
-	defer st.Unlock()
-	if st.SustainedUsed != before+1 {
-		t.Errorf("SustainedUsed = %d, want %d — the combined path must deduct",
-			st.SustainedUsed, before+1)
-	}
-}
-
-func TestEveryGrantPathDeductsExactlyOnce(t *testing.T) {
-	// The sustained limit is only a bound if no path can issue a ticket for free.
-	eng, st := testEngine(t)
-
-	before := st.SustainedUsed
-	eng.TryAcquire(AcquireRequest{ApplianceID: "b1", PriorityClass: state.PriorityHigh})
-	eng.GrantFromQueue(&queue.Item{
-		ApplianceID:   "b2",
-		PriorityClass: state.PriorityMedium,
-		QueuedAt:      time.Now(),
-		ResponseChan:  make(chan bool, 1),
-	})
-	reportFor(t, eng, "b3", 200)
-	r := report("b3", 200, 50, 30, 50, "50;w=30", 0)
-	r.NextPriorityClass = state.PriorityHigh
-	eng.TryReportAndAcquire(r)
-
-	st.Lock()
-	defer st.Unlock()
-	if got := st.SustainedUsed - before; got != 3 {
-		t.Errorf("three grants moved the sustained budget by %d, want 3", got)
-	}
-}
-
-func TestSustainedLimitStopsDispatchAcrossAppliances(t *testing.T) {
-	eng, st := testEngine(t)
-
-	st.Lock()
-	st.SustainedLimit = 2
-	st.SustainedUsed = 2
-	st.Unlock()
-
-	token, _, code := eng.TryAcquire(AcquireRequest{ApplianceID: "c1", PriorityClass: state.PriorityHigh})
+	token, _, code := eng.TryAcquire(AcquireRequest{ApplianceID: "reserve", PriorityClass: state.PriorityHigh})
 	if code != 0 || token != "" {
-		t.Fatalf("expected the request to be queued rather than granted, got token=%q code=%d", token, code)
+		t.Fatalf("expected the request to be queued at the reserve boundary, got token=%q code=%d", token, code)
 	}
 	if eng.Queue.Len() != 1 {
 		t.Errorf("queue depth = %d, want the request parked at 1", eng.Queue.Len())
 	}
 }
 
-func TestPenaltyAdoptsReportedWindowAndCutsLimit(t *testing.T) {
+func TestPenaltyAdoptsReportedWindow(t *testing.T) {
 	eng, st := testEngine(t)
 	reportFor(t, eng, "d1", 429)
 
@@ -251,12 +153,9 @@ func TestPenaltyAdoptsReportedWindowAndCutsLimit(t *testing.T) {
 
 	st.Lock()
 	defer st.Unlock()
-	if st.SustainedWindowSec != 894 {
-		t.Errorf("SustainedWindowSec = %d, want the 894s Retry-After wired back from NS",
-			st.SustainedWindowSec)
-	}
-	if st.SustainedLimit != 5 {
-		t.Errorf("SustainedLimit = %d, want 5 — halved from 10 by the penalty", st.SustainedLimit)
+	if st.PenaltyWindowSec != 894 {
+		t.Errorf("PenaltyWindowSec = %d, want the 894s Retry-After wired back from NS",
+			st.PenaltyWindowSec)
 	}
 	if !st.LockdownActive {
 		t.Error("expected the penalty to hold a lockdown")
@@ -296,8 +195,8 @@ func TestPenaltyWithoutRetryAfterKeepsLearnedWindow(t *testing.T) {
 
 	st.Lock()
 	defer st.Unlock()
-	if st.SustainedWindowSec != 894 {
-		t.Errorf("SustainedWindowSec = %d, want the learned 894 retained", st.SustainedWindowSec)
+	if st.PenaltyWindowSec != 894 {
+		t.Errorf("PenaltyWindowSec = %d, want the learned 894 retained", st.PenaltyWindowSec)
 	}
 	if !st.LockdownActive {
 		t.Error("expected the penalty to still be held")
@@ -319,7 +218,6 @@ func TestUnmatchedTokenDoesNotMoveQuota(t *testing.T) {
 	eng, st := testEngine(t)
 
 	st.Lock()
-	before := st.SustainedUsed
 	remaining := st.LocalRemaining
 	st.Unlock()
 
@@ -327,9 +225,6 @@ func TestUnmatchedTokenDoesNotMoveQuota(t *testing.T) {
 
 	st.Lock()
 	defer st.Unlock()
-	if st.SustainedUsed != before {
-		t.Errorf("SustainedUsed moved to %d on an unmatched token", st.SustainedUsed)
-	}
 	if st.LocalRemaining != remaining {
 		t.Errorf("LocalRemaining moved to %d on an unmatched token", st.LocalRemaining)
 	}
@@ -505,12 +400,6 @@ func TestRealExternalUsageIsAttributedOnceWithoutDoubleCounting(t *testing.T) {
 func TestFairShareLimitsBurstyApplianceWhileOtherMakesProgress(t *testing.T) {
 	eng, st := testEngine(t)
 
-	// The default test sustained budget is deliberately small; fairness is what
-	// this test exercises, so remove that limit from the picture.
-	st.Lock()
-	st.SustainedLimit = 1000
-	st.Unlock()
-
 	// Two appliances have demand. The pinger holds one ticket; the bursty
 	// appliance then tries to consume the whole bucket.
 	pingerTok, _, code := eng.TryAcquire(AcquireRequest{
@@ -578,9 +467,6 @@ func TestFairShareLimitsBurstyApplianceWhileOtherMakesProgress(t *testing.T) {
 
 func TestSingleApplianceBurstStillUsesFullBucket(t *testing.T) {
 	eng, st := testEngine(t)
-	st.Lock()
-	st.SustainedLimit = 1000
-	st.Unlock()
 
 	tok, _, code := eng.TryAcquire(AcquireRequest{
 		ApplianceID: "solo", PriorityClass: state.PriorityHigh,
@@ -699,10 +585,7 @@ func TestReaperReclaimsAtConfiguredTTLAndClassifiesLateReport(t *testing.T) {
 	cfg := state.Config{
 		BucketLimit:               50,
 		PolicyWindowSec:           30,
-		SustainedLimit:            1000,
-		SustainedWindowSec:        900,
-		SustainedMinLimit:         25,
-		SustainedMaxLimit:         1200,
+		ExternalReserve:           10,
 		TicketTTLSec:              3,
 		ApplianceMaxFraction:      0.7,
 		ApplianceActiveWindowMult: 2,
@@ -919,10 +802,7 @@ func TestReapedTicketConsumesLocalSlot(t *testing.T) {
 	cfg := state.Config{
 		BucketLimit:               50,
 		PolicyWindowSec:           30,
-		SustainedLimit:            1000,
-		SustainedWindowSec:        900,
-		SustainedMinLimit:         25,
-		SustainedMaxLimit:         1200,
+		ExternalReserve:           10,
 		TicketTTLSec:              3,
 		ApplianceMaxFraction:      0.7,
 		ApplianceActiveWindowMult: 2,
@@ -959,10 +839,7 @@ func TestAbandonedStatusZeroAfterReapIsExpected(t *testing.T) {
 	cfg := state.Config{
 		BucketLimit:               50,
 		PolicyWindowSec:           30,
-		SustainedLimit:            1000,
-		SustainedWindowSec:        900,
-		SustainedMinLimit:         25,
-		SustainedMaxLimit:         1200,
+		ExternalReserve:           10,
 		TicketTTLSec:              3,
 		ApplianceMaxFraction:      0.7,
 		ApplianceActiveWindowMult: 2,

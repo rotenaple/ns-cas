@@ -29,6 +29,8 @@ func RegisterRoutes(mux *http.ServeMux, database *db.DB, eng *handlers.Engine, s
 	}
 	mux.HandleFunc("/dashboard", h.serveDashboard)
 	mux.HandleFunc("/dashboard/", h.serveDashboard)
+	mux.HandleFunc("/favicon.svg", h.serveFavicon)
+	mux.HandleFunc("/favicon.ico", h.serveFavicon)
 	mux.HandleFunc("/api/logs", h.apiLogs)
 	mux.HandleFunc("/api/windows", h.apiWindows)
 	mux.HandleFunc("/api/anomalies", h.apiAnomalies)
@@ -48,33 +50,31 @@ type dashHandler struct {
 
 // liveStateJSON is the live state shared by HTML template and SSE events.
 type liveStateJSON struct {
-	LocalRemaining     int    `json:"remaining"`
-	InFlight           int    `json:"inFlight"`
-	Available          int    `json:"available"`
-	QueueDepth         int    `json:"queueDepth"`
-	LostQuotaSlots     int    `json:"lostQuotaSlots"`
-	LockdownActive     bool   `json:"lockdownActive"`
-	LockdownDisplay    string `json:"lockdownDisplay"`
-	WindowDisplay      string `json:"windowDisplay"`
-	WindowAccuracy     string `json:"windowAccuracy"`
-	WindowEndUnix      int64  `json:"windowEndUnix"`
-	WindowStartUnix    int64  `json:"windowStartUnix"`
-	WindowSec          int    `json:"windowSec"`
-	BucketLimit        int    `json:"bucketLimit"`
-	P1Remaining        int    `json:"p1Remaining"`
-	P2Remaining        int    `json:"p2Remaining"`
-	P3Remaining        int    `json:"p3Remaining"`
-	P1Allocated        int    `json:"p1Allocated"`
-	P2Allocated        int    `json:"p2Allocated"`
-	P3Allocated        int    `json:"p3Allocated"`
-	SharedRemaining    int    `json:"sharedRemaining"`
-	SharedAllocated    int    `json:"sharedAllocated"`
-	SustainedUsed      int    `json:"sustainedUsed"`
-	SustainedLimit     int    `json:"sustainedLimit"`
-	SustainedBaseline  int    `json:"sustainedBaseline"`
-	SustainedRemaining int    `json:"sustainedRemaining"`
-	SustainedWindowSec int    `json:"sustainedWindowSec"`
-	Penalties          int    `json:"penalties"`
+	LocalRemaining   int    `json:"remaining"`
+	InFlight         int    `json:"inFlight"`
+	Available        int    `json:"available"`
+	QueueDepth       int    `json:"queueDepth"`
+	LostQuotaSlots   int    `json:"lostQuotaSlots"`
+	LockdownActive   bool   `json:"lockdownActive"`
+	LockdownDisplay  string `json:"lockdownDisplay"`
+	WindowDisplay    string `json:"windowDisplay"`
+	WindowAccuracy   string `json:"windowAccuracy"`
+	WindowEndUnix    int64  `json:"windowEndUnix"`
+	WindowStartUnix  int64  `json:"windowStartUnix"`
+	WindowSec        int    `json:"windowSec"`
+	BucketLimit      int    `json:"bucketLimit"`
+	P1Remaining      int    `json:"p1Remaining"`
+	P2Remaining      int    `json:"p2Remaining"`
+	P3Remaining      int    `json:"p3Remaining"`
+	P1Allocated      int    `json:"p1Allocated"`
+	P2Allocated      int    `json:"p2Allocated"`
+	P3Allocated      int    `json:"p3Allocated"`
+	SharedRemaining  int    `json:"sharedRemaining"`
+	SharedAllocated  int    `json:"sharedAllocated"`
+	ExternalUsed     int    `json:"externalUsed"`
+	ExternalReserve  int    `json:"externalReserve"`
+	PenaltyWindowSec int    `json:"penaltyWindowSec"`
+	Penalties        int    `json:"penalties"`
 }
 
 // leaseRow is the dashboard-friendly view of a per-nation auth lease.
@@ -113,7 +113,7 @@ func (h *dashHandler) buildLiveState() liveStateJSON {
 	h.state.Lock()
 	defer h.state.Unlock()
 
-	avail := h.state.Available()
+	avail := h.state.Dispatchable()
 
 	windowDisplay := ""
 	windowAccuracy := ""
@@ -142,39 +142,32 @@ func (h *dashHandler) buildLiveState() liveStateJSON {
 		lockdownDisplay = "429 — until " + h.state.LockdownUntil.Local().Format("15:04:05 MST")
 	}
 
-	sustainedRemaining := h.state.SustainedLimit - h.state.SustainedUsed
-	if sustainedRemaining < 0 {
-		sustainedRemaining = 0
-	}
-
 	return liveStateJSON{
-		LocalRemaining:     h.state.LocalRemaining,
-		InFlight:           h.state.InFlight,
-		Available:          avail,
-		QueueDepth:         h.eng.Queue.Len(),
-		LostQuotaSlots:     h.state.LostQuotaSlots,
-		LockdownActive:     h.state.LockdownActive,
-		LockdownDisplay:    lockdownDisplay,
-		WindowDisplay:      windowDisplay,
-		WindowAccuracy:     windowAccuracy,
-		WindowEndUnix:      windowEndUnix,
-		WindowStartUnix:    windowStartUnix,
-		WindowSec:          h.state.PolicyWindow(),
-		BucketLimit:        h.state.BucketLimit,
-		P1Remaining:        h.state.ClassRemaining[state.PriorityHigh],
-		P2Remaining:        h.state.ClassRemaining[state.PriorityMedium],
-		P3Remaining:        h.state.ClassRemaining[state.PriorityLow],
-		P1Allocated:        h.state.ClassAllocated[state.PriorityHigh],
-		P2Allocated:        h.state.ClassAllocated[state.PriorityMedium],
-		P3Allocated:        h.state.ClassAllocated[state.PriorityLow],
-		SharedRemaining:    h.state.SharedRemaining,
-		SharedAllocated:    h.state.SharedAllocated,
-		SustainedUsed:      h.state.SustainedUsed,
-		SustainedLimit:     h.state.SustainedLimit,
-		SustainedBaseline:  h.state.Config().SustainedLimit,
-		SustainedRemaining: sustainedRemaining,
-		SustainedWindowSec: h.state.SustainedWindowSec,
-		Penalties:          h.state.Penalties,
+		LocalRemaining:   h.state.LocalRemaining,
+		InFlight:         h.state.InFlight,
+		Available:        avail,
+		QueueDepth:       h.eng.Queue.Len(),
+		LostQuotaSlots:   h.state.LostQuotaSlots,
+		LockdownActive:   h.state.LockdownActive,
+		LockdownDisplay:  lockdownDisplay,
+		WindowDisplay:    windowDisplay,
+		WindowAccuracy:   windowAccuracy,
+		WindowEndUnix:    windowEndUnix,
+		WindowStartUnix:  windowStartUnix,
+		WindowSec:        h.state.PolicyWindow(),
+		BucketLimit:      h.state.BucketLimit,
+		P1Remaining:      h.state.ClassRemaining[state.PriorityHigh],
+		P2Remaining:      h.state.ClassRemaining[state.PriorityMedium],
+		P3Remaining:      h.state.ClassRemaining[state.PriorityLow],
+		P1Allocated:      h.state.ClassAllocated[state.PriorityHigh],
+		P2Allocated:      h.state.ClassAllocated[state.PriorityMedium],
+		P3Allocated:      h.state.ClassAllocated[state.PriorityLow],
+		SharedRemaining:  h.state.SharedRemaining,
+		SharedAllocated:  h.state.SharedAllocated,
+		ExternalUsed:     h.state.WindowAccountedExternal,
+		ExternalReserve:  h.state.ExternalReserve(),
+		PenaltyWindowSec: h.state.PenaltyWindowSec,
+		Penalties:        h.state.Penalties,
 	}
 }
 
@@ -182,6 +175,15 @@ func (h *dashHandler) buildLiveState() liveStateJSON {
 
 //go:embed template.html
 var dashboardHTML string
+
+//go:embed favicon.svg
+var faviconSVG []byte
+
+func (h *dashHandler) serveFavicon(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(faviconSVG)
+}
 
 var dashTmpl = template.Must(template.New("dash").Funcs(template.FuncMap{
 	"derefInt": func(p *int) int {

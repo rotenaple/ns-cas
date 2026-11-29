@@ -122,6 +122,65 @@ The ledger is stored in `CAS_NATION_DB_PATH` (default `/data/nation.db`),
 separate from `cas.db`. `CAS_INTENT_MODE` defaults to `enforce`; clients that do
 not send intents see exactly the old behavior.
 
+### Nation leases
+
+Tickets coordinate quota per request. Leases coordinate a nation's **login
+session** across a multi-call block (issue solving, card junk/gift batches).
+Leases are per nation; the holder is `appliance_id` + `instance_id`. They are
+independent of the 10 s ticket lifetime.
+
+```json
+// POST /v1/leases
+{"appliance_id":"ns-scrapper","instance_id":"run-uuid","nation":"nation_x","action":"cards","ttl_seconds":300}
+// -> 200 {"nation":"nation_x","token":"...","appliance_id":"...","instance_id":"...","action":"cards","acquired_at":"...","expires_at":"..."}
+// -> 409 {"action":"BUSY","reason":"leased","holder":{...},"retry_at":"..."}
+
+// POST /v1/leases/renew
+{"appliance_id":"ns-scrapper","instance_id":"run-uuid","token":"...","ttl_seconds":300}
+
+// POST /v1/leases/release
+{"appliance_id":"ns-scrapper","instance_id":"run-uuid","token":"..."}
+// -> 204 (idempotent)
+
+// GET /v1/leases/{nation}
+// -> 200 lease or 404
+```
+
+Use the lease token on every acquire in the block:
+
+```json
+{"appliance_id":"ns-scrapper","instance_id":"run-uuid","priority_class":"P2_MEDIUM",
+ "intent":{"nation":"nation_x","action":"junk_card_prepare","counts_as_login":true,"lease_token":"..."}}
+```
+
+Admission:
+
+* `lease_token`: a supplied token must match the live lease for the same
+  appliance/instance. Missing/expired tokens return `409 BUSY` with reason
+  `lease_expired`, so a client never silently continues unleased.
+* `admission.require_lease`: no token means `409 BUSY` reason `lease_required`.
+* `admission.skip_if_leased`: another holder means `200 SKIP` reason `leased`;
+  the same holder proceeds.
+
+Single actions can use an auto-lease on `/acquire` and release it with the
+report, with no extra round trip:
+
+```json
+{"appliance_id":"obf-pinger","instance_id":"session-uuid","priority_class":"P2_MEDIUM",
+ "intent":{"nation":"nation_x","action":"ping","counts_as_login":true},
+ "lease":{"nation":"nation_x","action":"ping","ttl_seconds":60}}
+// 200 response includes "lease": {...}
+
+// POST /report
+{"token":"...","appliance_id":"obf-pinger","instance_id":"session-uuid",
+ "status_code":200,"success":true,"release_lease":true}
+```
+
+TTL defaults to 120 s, minimum 10 s, maximum 600 s. Auto-leases are clamped to
+at least 60 s so they survive the long-poll. Same-holder re-acquire extends the
+lease. Expired leases are reclaimable; a holder crash does not block the nation
+beyond the TTL.
+
 For `/report-and-acquire`, include `next_priority_class` (the class of the next request) and
 optionally `backlog` (same semantics as `/acquire`).
 

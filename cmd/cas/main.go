@@ -83,6 +83,13 @@ func main() {
 	eng := handlers.NewEngine(st, q, database, maxQueue)
 	eng.Nations = nationDB
 	eng.IntentMode = intentMode
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			nationDB.ReapLeases(time.Now().UTC())
+		}
+	}()
 
 	// ---- HTTP router ----
 	mux := http.NewServeMux()

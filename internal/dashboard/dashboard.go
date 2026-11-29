@@ -139,7 +139,7 @@ func (h *dashHandler) buildLiveState() liveStateJSON {
 
 	lockdownDisplay := "None"
 	if h.state.LockdownActive {
-		lockdownDisplay = "429 — until " + h.state.LockdownUntil.Local().Format("15:04:05 MST")
+		lockdownDisplay = "Until " + h.state.LockdownUntil.Local().Format("15:04:05 MST")
 	}
 
 	return liveStateJSON{
@@ -317,7 +317,7 @@ func (h *dashHandler) serveDashboard(w http.ResponseWriter, r *http.Request) {
 		ApplianceFilter string
 		Leases          []leaseRow
 	}{
-		GeneratedAt:     time.Now().Format("02 Jan 2006 15:04:05 MST"),
+		GeneratedAt:     time.Now().Format("15:04:05"),
 		Live:            liveState,
 		Periods:         periods,
 		Logs:            logs,
